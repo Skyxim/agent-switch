@@ -51,7 +51,7 @@ irm https://raw.githubusercontent.com/Skyxim/agent-switch/main/install.ps1 | iex
 
 **Homebrew (macOS / Linux)**：
 ```bash
-brew install Skyxim/agent-switch/agent-switch
+brew install skyxim/tap/agent-switch
 ```
 
 ### 卸载

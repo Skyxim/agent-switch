@@ -113,7 +113,7 @@ jobs:
           SHA_LINUX_MUSL_INTEL=$(awk '{print $1}' release-assets/ags-${VERSION}-x86_64-unknown-linux-musl.tar.gz.sha256)
 
           # Clone Tap repository
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Skyxim/homebrew-agent-switch.git" /tmp/homebrew-tap
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Skyxim/homebrew-tap.git" /tmp/homebrew-tap
           cd /tmp/homebrew-tap
 
           # Render Formula/agent-switch.rb
