@@ -7,7 +7,7 @@ AI Agent (Codex & Antigravity) 多账号凭证切换与配额管理工具。
 - **多账号切换**：统一管理 OpenAI Codex 与 Google Antigravity 账号凭证，支持查看账号列表并快速切换当前活跃账号。
 - **凭据存储方式**：当前仅支持通过环境变量密钥进行加密存储；若未设置密钥，则以明文形式保存。
 - **导出与导入**：支持将账号凭据导出为加密备份归档，方便在不同设备间迁移与恢复。
-- **配额与用量**：实时查询各账号的额度与使用情况（如 Codex 的 5 小时与每周窗口限额、Antigravity 的配额使用比例）。
+- **配额与用量**：查询各 Codex 账号的 5 小时与每周限额，以及 Antigravity CLI 当前登录账号的用量。
 
 ## 环境变量与安全性
 
@@ -90,7 +90,7 @@ ags agy ls               # 列出已保存的 Antigravity 账号
 ags agy sw <name>        # 切换账号（支持 '-' 切回上一账号）
 ags agy current          # 查看当前活跃账号详情
 ags agy rm <name>        # 删除账号
-ags agy usage            # 查看 Google Cloud Code 配额与用量
+ags agy usage            # 通过 agy -p /usage 查看当前登录账号的用量
 
 # ================= 导出与导入 =================
 # 导出加密备份归档（支持交互输入口令或传参）
@@ -105,6 +105,8 @@ ags import ./ags-backup.agx -k "my-archive-password"
 # 导入时如遇旧不兼容数据直接清理重置
 ags import ./ags-backup.agx -k "my-archive-password" --clean
 ```
+
+Antigravity 用量查询需要将官方 `agy` 加入 `PATH` 并先在 CLI 中登录。`ags agy usage`、`ags usage agy` 和 `ags usage` 都通过 `agy -p /usage` 获取当前登录账号的报告。 [Antigravity CLI 无交互模式](https://antigravity.google/docs/cli/headless/)
 
 ## 工程指令
 

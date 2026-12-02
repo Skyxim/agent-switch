@@ -1,4 +1,4 @@
-use crate::agent::AgentApp;
+use crate::agent::{AgentApp, UsageReport};
 use crate::crypto::CryptoProvider;
 use crate::ui::AccountTableOptions;
 use crate::vault::Store;
@@ -122,20 +122,18 @@ pub async fn execute_usage(
     crypto: &dyn CryptoProvider,
     show_header: bool,
 ) -> Result<()> {
-    match agent.fetch_usage(store, crypto).await {
-        Ok(report) => {
+    match agent.fetch_usage(store, crypto).await? {
+        UsageReport::Accounts(report) => {
             crate::ui::progress::render_usage_report(&report, show_header);
-            Ok(())
         }
-        Err(e) => {
-            eprintln!(
-                "{}: {}",
-                format!("{} usage error", agent.display_name()).red(),
-                e
-            );
-            Err(e)
+        UsageReport::Text(text) => {
+            if show_header {
+                println!("{}", agent.display_name().bold());
+            }
+            println!("{}", text.trim_end_matches(['\r', '\n']));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,7 +141,6 @@ mod tests {
     use super::*;
     use crate::agent::traits::{
         AccountDisplayItem, AccountIdentity, AccountListModel, BoxFuture, CurrentAccountInfo,
-        UsageReport,
     };
     use crate::crypto::plain::PlaintextCryptoProvider;
     use crate::vault::Account;
@@ -241,7 +238,11 @@ mod tests {
             _store: &'a Store,
             _crypto: &'a dyn CryptoProvider,
         ) -> BoxFuture<'a, Result<UsageReport>> {
-            Box::pin(async move { Ok(UsageReport::new("Mock")) })
+            Box::pin(async {
+                Ok(UsageReport::Accounts(crate::model::AppUsageReport::new(
+                    "Mock",
+                )))
+            })
         }
     }
 

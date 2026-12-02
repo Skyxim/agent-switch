@@ -804,7 +804,11 @@ impl AgentApp for CodexAgent {
         store: &'a Store,
         crypto: &'a dyn CryptoProvider,
     ) -> BoxFuture<'a, Result<UsageReport>> {
-        Box::pin(async move { self.collect_usage_report(store, crypto).await })
+        Box::pin(async move {
+            self.collect_usage_report(store, crypto)
+                .await
+                .map(UsageReport::Accounts)
+        })
     }
 }
 

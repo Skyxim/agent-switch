@@ -98,9 +98,9 @@ pub enum Commands {
         agent: Option<String>,
     },
 
-    /// View quota and usage across all accounts and agents
+    /// 查看各 Codex 账号及当前 Antigravity 账号的用量
     Usage {
-        /// Target agent (codex, agy; if omitted, checks both)
+        /// 指定 Agent（codex 或 agy，默认查询两者）
         agent: Option<String>,
     },
 
@@ -179,7 +179,7 @@ pub enum AgyCommands {
         name: String,
     },
 
-    /// Query quota and usage from Google Cloud Code backend
+    /// 通过 agy 查看当前 Antigravity 账号的用量
     Usage,
 }
 

@@ -13,8 +13,12 @@ use std::pin::Pin;
 /// Boxed pinned future for object-safe asynchronous operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-// Re-export / alias usage types for standardized domain modeling
-pub type UsageReport = AppUsageReport;
+#[derive(Debug)]
+pub enum UsageReport {
+    Accounts(AppUsageReport),
+    Text(String),
+}
+
 pub type UsageWindow = QuotaWindow;
 pub type UsageGroup = QuotaGroup;
 pub type AccountUsage = AccountUsageReport;
