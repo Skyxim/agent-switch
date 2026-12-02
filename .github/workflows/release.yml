@@ -68,6 +68,8 @@ jobs:
     name: Publish GitHub Release
     needs: build-release
     runs-on: ubuntu-latest
+    env:
+      HAS_PROTON_PASS_PAT: ${{ secrets.PROTON_PASS_PAT != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,20 +92,22 @@ jobs:
           generate_release_notes: true
 
       - name: Load Secrets from Proton Pass
-        if: ${{ secrets.PROTON_PASS_PAT != '' }}
+        id: tap_secrets
+        if: env.HAS_PROTON_PASS_PAT == 'true'
         uses: protonpass/load-secret-action@v1.1.0
-        with:
-          personal-access-token: ${{ secrets.PROTON_PASS_PAT }}
-          export-env: true
         env:
+          PROTON_PASS_PERSONAL_ACCESS_TOKEN: ${{ secrets.PROTON_PASS_PAT }}
           HOMEBREW_TAP_TOKEN: "pass://Env/ci/HOMEBREW_TAP_TOKEN"
 
       - name: Update Homebrew Tap Formula
-        if: env.HOMEBREW_TAP_TOKEN != '' || secrets.HOMEBREW_TAP_TOKEN != ''
         env:
-          HOMEBREW_TAP_TOKEN: ${{ env.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ steps.tap_secrets.outputs.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "未配置 Homebrew Tap 发布凭证，跳过 formula 更新。"
+            exit 0
+          fi
           VERSION="${GITHUB_REF#refs/tags/v}"
 
           # Extract SHA256 checksums from built release assets

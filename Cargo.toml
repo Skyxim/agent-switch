@@ -1,6 +1,6 @@
 [package]
 name = "agent-switch"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Fast, encrypted CLI switcher for AI agent credentials (Codex & Antigravity)"
 license = "MIT"

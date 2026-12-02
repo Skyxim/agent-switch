@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-02
+
+### Fixed
+
+- Antigravity 用量通过官方 `agy -p /usage` 查询当前登录账号，移除 Google API 直连和 OAuth Token 刷新路径。
+- 修复发布流程中 Homebrew formula 的凭证加载与条件判断。
+
 ## [1.0.1] - 2026-10-27
 
 ### Fixed
