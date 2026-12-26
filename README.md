@@ -78,7 +78,7 @@ ags info
 
 # ==================== Codex ====================
 ags codex add [alias]    # 保存当前 ~/.codex/auth.json 凭证
-ags codex login [alias] [--device-auth] [--force]
+ags codex login [alias] [--device-auth]
                          # 在隔离 CODEX_HOME 中调用官方 codex login 并导入加密保存
 ags codex ls             # 列出已保存的 Codex 账号
 ags codex sw <name>      # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
@@ -109,7 +109,7 @@ ags import ./ags-backup.agx -k "my-archive-password"
 ags import ./ags-backup.agx -k "my-archive-password" --clean
 ```
 
-`ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。默认拒绝覆盖已存在的同一 ChatGPT 身份；确认需要更新时使用 `--force`，失败或取消不会改动已有快照。
+`ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。再次登录同一 ChatGPT 身份时会原子替换已有快照；失败或取消不会改动已有快照。
 
 Antigravity 用量查询需要将官方 `agy` 加入 `PATH` 并先在 CLI 中登录。`ags agy usage`、`ags usage agy` 和 `ags usage` 都通过 `agy -p /usage` 获取当前登录账号的报告。 [Antigravity CLI 无交互模式](https://antigravity.google/docs/cli/headless/)
 

@@ -221,10 +221,6 @@ pub enum CodexCommands {
         /// Use Codex's official device authorization flow
         #[arg(long)]
         device_auth: bool,
-
-        /// Replace an existing account with the same ChatGPT identity
-        #[arg(long, alias = "overwrite")]
-        force: bool,
     },
 
     /// List all saved Codex accounts

@@ -20,13 +20,8 @@ pub async fn handle_codex(
             execute_add(&agent, store, crypto, name.as_deref())?;
             Ok(0)
         }
-        CodexCommands::Login {
-            name,
-            device_auth,
-            force,
-        } => {
-            let report =
-                login_codex_account(store, crypto, name.as_deref(), device_auth, force).await?;
+        CodexCommands::Login { name, device_auth } => {
+            let report = login_codex_account(store, crypto, name.as_deref(), device_auth).await?;
             let display_name = report.account.alias.as_deref().unwrap_or("-");
             if report.updated {
                 println!(
