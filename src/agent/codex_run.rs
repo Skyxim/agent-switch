@@ -1457,11 +1457,10 @@ fn validate_config(config: &Value, expected_account_id: &str) -> Result<()> {
     if config["cli_auth_credentials_store"] != "ephemeral" {
         bail!("isolated Codex session requires cli_auth_credentials_store=\"ephemeral\"");
     }
-    if let Some(providers) = config["model_providers"].as_object() {
-        // 任何自定义 provider 定义都可能改变认证或路由；隔离会话只允许默认 OpenAI。
-        if !providers.is_empty() {
-            bail!("isolated Codex session does not allow custom model_providers");
-        }
+    // 自定义 provider 定义本身不危险；只拒绝覆盖内置 openai provider。
+    // profile / thread 中仍由 changes_auth_routing 阻止实际切换到其他 provider。
+    if !config["model_providers"]["openai"].is_null() {
+        bail!("isolated Codex session does not allow overriding model_providers.openai");
     }
     if !matches!(
         config["chatgpt_base_url"].as_str(),
@@ -1704,16 +1703,16 @@ async fn read_frame(reader: &mut BufReader<Box<dyn AsyncRead + Unpin + Send>>) -
         if chunk.is_empty() {
             bail!("app-server disconnected");
         }
-        let end = chunk.iter().position(|byte| *byte == b'\n');
-        let length = end.map_or(chunk.len(), |end| end + 1);
-        if bytes.len() + length > MAX_FRAME {
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let payload_len = newline.unwrap_or(chunk.len());
+        let consumed = payload_len + usize::from(newline.is_some());
+        if bytes.len().saturating_add(consumed) > MAX_FRAME {
             bail!("app-server message exceeds size limit");
         }
-        bytes.extend_from_slice(&chunk[..length]);
-        reader.consume(length);
-        if let Some(end) = end {
-            return serde_json::from_slice(&bytes[..end])
-                .map_err(|_| anyhow!("invalid app-server JSON"));
+        bytes.extend_from_slice(&chunk[..payload_len]);
+        reader.consume(consumed);
+        if newline.is_some() {
+            return serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid app-server JSON"));
         }
     }
 }
@@ -2611,10 +2610,12 @@ mod tests {
     use crate::vault::{Account, Store};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::task::{Context, Poll};
     use tempfile::tempdir;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, ReadBuf};
 
     fn synthetic_jwt_with_signature(
         account_id: &str,
@@ -2832,6 +2833,19 @@ mod tests {
         let mut unrelated = json!({"id": 1, "method": "account/read", "params": []});
         assert!(force_current_account_only("account/read", &mut unrelated));
         assert_eq!(unrelated["params"], json!([]));
+    }
+
+    #[test]
+    fn validate_config_allows_named_providers_but_rejects_openai_override() {
+        let mut config = valid_isolated_config();
+        config["model_providers"] = json!({
+            "custom": {"name": "Custom", "base_url": "https://api.example.invalid/v1"}
+        });
+        validate_config(&config, "synthetic-account").unwrap();
+
+        config["model_providers"]["openai"] = json!({"base_url": "https://other.invalid/v1"});
+        let error = validate_config(&config, "synthetic-account").unwrap_err();
+        assert!(error.to_string().contains("model_providers.openai"));
     }
 
     #[test]
@@ -3653,6 +3667,50 @@ mod tests {
         );
         bridge_result.unwrap();
         ui_task.await.unwrap();
+    }
+
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+        offset: usize,
+    }
+
+    impl tokio::io::AsyncRead for ChunkedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.index >= self.chunks.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let remaining = &self.chunks[self.index][self.offset..];
+            let count = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..count]);
+            self.offset += count;
+            if self.offset == self.chunks[self.index].len() {
+                self.index += 1;
+                self.offset = 0;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_frame_accepts_fragmented_json_line() {
+        let reader = ChunkedReader {
+            chunks: vec![
+                b"{\"id\":1,\"method\":\"".to_vec(),
+                b"config/read\",\"params\":{}}\n".to_vec(),
+            ],
+            index: 0,
+            offset: 0,
+        };
+        let mut reader: BufReader<Box<dyn AsyncRead + Unpin + Send>> =
+            BufReader::new(Box::new(reader));
+        let frame = read_frame(&mut reader).await.unwrap();
+        assert_eq!(frame["method"], "config/read");
+        assert_eq!(frame["id"], 1);
     }
 
     #[cfg(unix)]
