@@ -1,3 +1,4 @@
+use crate::agent::codex_login::login_codex_account;
 use crate::agent::CodexAgent;
 use crate::commands::common::{
     execute_add, execute_current, execute_list, execute_rm, execute_switch, execute_usage,
@@ -17,6 +18,27 @@ pub async fn handle_codex(
     match cmd {
         CodexCommands::Add { name } => {
             execute_add(&agent, store, crypto, name.as_deref())?;
+            Ok(0)
+        }
+        CodexCommands::Login {
+            name,
+            device_auth,
+            force,
+        } => {
+            let report =
+                login_codex_account(store, crypto, name.as_deref(), device_auth, force).await?;
+            let display_name = report.account.alias.as_deref().unwrap_or("-");
+            if report.updated {
+                println!(
+                    "✓ Updated existing Codex account '{}' ({})",
+                    display_name, report.account.email
+                );
+            } else {
+                println!(
+                    "✓ Saved new Codex account '{}' ({})",
+                    display_name, report.account.email
+                );
+            }
             Ok(0)
         }
         CodexCommands::List => {

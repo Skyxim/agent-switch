@@ -63,3 +63,19 @@ fn codex_help_distinguishes_global_switch_from_isolated_run() {
     assert!(stdout.contains("Switch the active Codex account"));
     assert!(stdout.contains("isolated session"));
 }
+
+#[test]
+fn codex_login_help_documents_official_isolated_flow() {
+    let output = binary()
+        .args(["codex", "login", "--help"])
+        .output()
+        .expect("ags should start");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("official Codex CLI"));
+    assert!(stdout.contains("--device-auth"));
+    assert!(stdout.contains("--force"));
+    assert!(stdout.contains("CODEX_HOME"));
+    assert!(stdout.contains("desktop login"));
+}
