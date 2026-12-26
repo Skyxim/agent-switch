@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Added
+
+- 新增系统凭据库加密存储、受控凭据迁移及加密导入导出兼容能力。
+- 新增 `ags codex run` 独立账号会话，隔离认证并通过 app-server bridge 接入 Codex TUI。
+- 新增 `ags codex login`，在隔离 `CODEX_HOME` 中调用官方 Codex 登录后加密保存；重复登录同一账号默认原子替换。
+
+### Fixed
+
+- 修复 Codex 隔离会话初始化、配置兼容与 app-server 帧解析问题。
+
 ## [1.0.2] - 2026-12-02
 
 ### Fixed
