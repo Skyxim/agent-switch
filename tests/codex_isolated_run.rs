@@ -165,7 +165,6 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.contains("Codex isolated session"));
     assert!(stderr.contains("Team/Workspace"));
-    assert!(stderr.contains("History note"));
     assert!(
         stderr.contains("Codex app-server"),
         "unexpected stderr: {stderr}"
@@ -221,7 +220,6 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
         coding.contains("ARGS <-c> <cli_auth_credentials_store=\"ephemeral\">"),
         "coding block:\n{coding}"
     );
-    assert!(coding.contains("<-c> <features.cli_resume_account_check=true>"));
     assert!(
         coding.contains("<app-server> <--stdio>"),
         "coding block:\n{coding}\nfull log:\n{log}"
@@ -243,7 +241,6 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
     for block in [coding, tui] {
         assert!(block.contains(&format!("ENV CODEX_HOME={}", codex_home.display())));
         assert!(block.contains("ENV CODEX_CA_CERTIFICATE=/synthetic/ca-cert.pem"));
-        assert!(block.contains("ENV CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1"));
         for removed in [
             "AGS_HOME",
             "AGS_KEY",

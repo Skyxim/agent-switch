@@ -34,9 +34,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 #[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
 
-/// Codex CLI 的最低兼容版本。0.179 与 0.180 均提供 `chatgptAuthTokens` 登录、
-/// 刷新回调、`currentAccountOnly` 与 `cli_resume_account_check`；本模块会阻断
-/// `accountSession/*` 切换并强制账号范围历史过滤。
+/// Codex CLI 的最低兼容版本。0.179 与 0.180 均提供 `chatgptAuthTokens` 登录与
+/// 刷新回调；本模块只负责认证注入，其余协议行为交由原版 Codex。
 pub const MIN_SUPPORTED_CODEX_VERSION: (u64, u64, u64) = (0, 179, 0);
 
 /// 官方 OAuth 刷新入口。CLI 路径只使用该地址，不会被环境变量覆盖。
@@ -57,10 +56,6 @@ const REFRESH_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_TOKEN_BYTES: usize = 128 * 1024;
 const MAX_REFRESH_RESPONSE_BYTES: usize = 128 * 1024;
-
-const HISTORY_BOUNDARY_NOTE: &str = "History note: this session shares CODEX_HOME with desktop Codex; \
-thread lists and searches are restricted with currentAccountOnly=true. Resume/fork require rollout metadata \
-owned by the selected account; untagged legacy threads may still be listed but cannot be resumed or forked here.";
 
 /// 运行隔离 Codex 会话的配置。
 ///
@@ -138,6 +133,8 @@ fn resolve_codex_home_from_env(
 
 /// 使用指定已保存账号运行独立 Codex 会话。
 ///
+/// 只负责把已保存账号的认证材料注入 app-server；配置、provider、profile、
+/// 历史、会话重启/恢复、工作区和 Codex 子命令均由原版 Codex 自己处理。
 /// 不切换注册表 active、不修改桌面默认 `auth.json`，返回 Codex TUI 的退出码。
 pub async fn run_codex_isolated(
     store: &Store,
@@ -178,11 +175,9 @@ pub async fn run_codex_isolated_with_options(
     codex_args: &[String],
     options: CodexRunOptions,
 ) -> Result<i32> {
-    validate_codex_args(codex_args)?;
     let registry = store.load_registry()?;
     let index = registry.find(query)?;
     let account = registry.accounts[index].clone();
-    validate_registry_principal_uniqueness(&registry, store, crypto)?;
     let raw = store.read_account(&account.key, crypto).with_context(|| {
         format!(
             "failed to load saved Codex account '{}'",
@@ -190,7 +185,6 @@ pub async fn run_codex_isolated_with_options(
         )
     })?;
     let snapshot = CredentialSnapshot::parse(&raw, Some(&account))?;
-    validate_registry_match(&account, &snapshot.identity)?;
 
     let endpoint = options
         .refresh_endpoint
@@ -216,7 +210,6 @@ pub async fn run_codex_isolated_with_options(
             "Codex isolated session: {}",
             coordinator.identity().describe_for_display(&account)
         );
-        eprintln!("{HISTORY_BOUNDARY_NOTE}");
     }
 
     run_isolated_bridge(store, &options, &coordinator, codex_args, codex_version).await
@@ -228,54 +221,6 @@ fn display_account(account: &Account) -> String {
         .clone()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| account.email.clone())
-}
-
-fn validate_registry_match(account: &Account, identity: &CodexIdentity) -> Result<()> {
-    if let Some(email) = identity.email.as_deref().filter(|v| !v.is_empty()) {
-        if !account.email.is_empty()
-            && account.email != "unknown_codex_user"
-            && account.email != "api_key_user"
-            && !account.email.eq_ignore_ascii_case(email)
-        {
-            bail!(
-                "saved credential identity does not match registry account '{}'; re-add this account with `ags codex add`",
-                display_account(account)
-            );
-        }
-    }
-    if account.key.starts_with("codex:") {
-        let scoped_key = format!("codex:{}:{}", identity.account_id, identity.user_id);
-        if account.key == scoped_key {
-            return Ok(());
-        }
-        let suffix = &account.key["codex:".len()..];
-        if suffix.split(':').count() == 2 {
-            bail!(
-                "saved credential belongs to a different ChatGPT workspace/account than registry key for '{}'; re-add this account with `ags codex add`",
-                display_account(account)
-            );
-        }
-        let matches_user = !suffix.is_empty()
-            && (suffix == identity.user_id
-                || identity
-                    .emails()
-                    .iter()
-                    .any(|email| suffix.eq_ignore_ascii_case(email)));
-        if !matches_user && !account.key.starts_with("codex:unknown") {
-            // 旧版快照可能以 email 或 opaque subject 作为 key；只要 email 一致就允许兼容。
-            let email_matches = identity
-                .email
-                .as_deref()
-                .is_some_and(|email| account.email.eq_ignore_ascii_case(email));
-            if !email_matches {
-                bail!(
-                    "saved credential identity does not match registry key for '{}'; re-add this account with `ags codex add`",
-                    display_account(account)
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -290,10 +235,6 @@ struct CodexIdentity {
 impl CodexIdentity {
     fn same_principal(&self, other: &Self) -> bool {
         self.account_id == other.account_id && self.user_id == other.user_id
-    }
-
-    fn emails(&self) -> Vec<&str> {
-        self.email.as_deref().into_iter().collect()
     }
 
     fn ensure_same_principal(&self, other: &Self) -> Result<()> {
@@ -658,271 +599,6 @@ fn normalize_plan_type(raw: &str) -> String {
         "hc" => "enterprise".to_string(),
         _ => trimmed.to_string(),
     }
-}
-
-fn plan_type_display(raw: &str) -> Option<&'static str> {
-    match normalize_plan_type(raw).to_ascii_lowercase().as_str() {
-        "free" => Some("free"),
-        "go" => Some("go"),
-        "plus" => Some("plus"),
-        "pro" => Some("pro"),
-        "prolite" => Some("prolite"),
-        "promax" => Some("promax"),
-        "team" => Some("team"),
-        "self_serve_business_prolite" => Some("self_serve_business_prolite"),
-        "self_serve_business_usage_based" => Some("self_serve_business_usage_based"),
-        "business" => Some("business"),
-        "ent26" => Some("ent26"),
-        "hc_consumption" => Some("hc_consumption"),
-        "law" => Some("law"),
-        "finserv" => Some("finserv"),
-        "enterprise_cbp_automation" => Some("enterprise_cbp_automation"),
-        "enterprise_cbp_usage_based" => Some("enterprise_cbp_usage_based"),
-        "enterprise" => Some("enterprise"),
-        "edu" => Some("edu"),
-        "edu_plus" => Some("edu_plus"),
-        "edu_pro" => Some("edu_pro"),
-        "sci" => Some("sci"),
-        "sci_plus" => Some("sci_plus"),
-        "unknown" => Some("unknown"),
-        _ => None,
-    }
-}
-
-fn plans_equivalent(left: &str, right: &str) -> bool {
-    match (plan_type_display(left), plan_type_display(right)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// 验证并抽取命令行透传给 Codex 的参数，不修改用户参数。
-///
-/// 只拦截会改变远端连接或认证/Provider 路由的选项；`-p/--profile` 与模型参数等
-/// 正常 TUI 选项会原样保留。
-fn validate_codex_args(codex_args: &[String]) -> Result<()> {
-    let mut i = 0usize;
-    let mut first_positional: Option<&str> = None;
-    while i < codex_args.len() {
-        let arg = &codex_args[i];
-        if arg == "--" {
-            break;
-        }
-        if arg == "--remote"
-            || arg.starts_with("--remote=")
-            || arg == "--remote-auth-token-env"
-            || arg.starts_with("--remote-auth-token-env=")
-        {
-            bail!("隔离会话已管理 --remote 连接；不允许在 Codex 参数中指定远端端点");
-        }
-        if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
-            bail!("隔离会话绑定已保存的 ChatGPT 账号，不能同时使用 --oss/--local-provider");
-        }
-        if arg == "--cloud" {
-            bail!("隔离会话只运行本地 Codex TUI，不允许使用 --cloud 发起云端会话");
-        }
-        if arg == "-c" || arg == "--config" {
-            let value = codex_args
-                .get(i + 1)
-                .ok_or_else(|| anyhow::anyhow!("Codex 参数 {arg} 缺少配置值，已拒绝启动"))?;
-            if sensitive_config_override(value) {
-                bail!("隔离会话禁止通过 {arg} 修改认证或 Provider 路由配置");
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--config=") {
-            if sensitive_config_override(value) {
-                bail!("隔离会话禁止通过 --config 修改认证或 Provider 路由配置");
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("-c") && arg.len() > 2 {
-            let value = &arg[2..];
-            if sensitive_config_override(value) {
-                bail!("隔离会话禁止通过 -c 修改认证或 Provider 路由配置");
-            }
-            i += 1;
-            continue;
-        }
-
-        if matches!(
-            arg.as_str(),
-            "-p" | "--profile"
-                | "-m"
-                | "--model"
-                | "-C"
-                | "--cd"
-                | "-s"
-                | "--sandbox"
-                | "-a"
-                | "--ask-for-approval"
-                | "--local-provider"
-                | "-i"
-                | "--image"
-                | "--add-dir"
-                | "--enable"
-                | "--disable"
-                | "--env"
-        ) {
-            if let Some(value) = codex_args.get(i + 1) {
-                if matches!(arg.as_str(), "-p" | "--profile") && value.trim().is_empty() {
-                    bail!("Codex profile 不能为空");
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if first_positional.is_none() {
-            first_positional = Some(arg);
-        }
-        i += 1;
-    }
-
-    if let Some(command) = first_positional {
-        const SUPPORTED_INTERACTIVE_COMMANDS: &[&str] = &["resume", "fork"];
-        const OTHER_CODEX_COMMANDS: &[&str] = &[
-            "agents",
-            "app",
-            "app-server",
-            "archive",
-            "completion",
-            "debug",
-            "delete",
-            "doctor",
-            "e",
-            "exec",
-            "exec-server",
-            "features",
-            "help",
-            "login",
-            "logout",
-            "mcp",
-            "migrate-nfs-db",
-            "migrate-rollouts",
-            "plugin",
-            "queue",
-            "remote-control",
-            "review",
-            "sandbox",
-            "unarchive",
-            "update",
-        ];
-        if OTHER_CODEX_COMMANDS.contains(&command)
-            && !SUPPORTED_INTERACTIVE_COMMANDS.contains(&command)
-        {
-            bail!(
-                "隔离会话仅支持交互式 Codex TUI 与 resume/fork，不允许运行 Codex 子命令 '{command}'；认证由 ags codex run 管理"
-            );
-        }
-    }
-    let _ = extract_profile_arg(codex_args)?;
-    Ok(())
-}
-
-fn validate_registry_principal_uniqueness(
-    registry: &crate::vault::Registry,
-    store: &Store,
-    crypto: &dyn CryptoProvider,
-) -> Result<()> {
-    let mut seen: HashMap<(String, String), String> = HashMap::new();
-    for account in &registry.accounts {
-        let raw = match store.read_account(&account.key, crypto) {
-            Ok(raw) => raw,
-            Err(_) => continue,
-        };
-        let Ok(snapshot) = CredentialSnapshot::parse(&raw, Some(account)) else {
-            continue;
-        };
-        let principal = (
-            snapshot.identity.account_id.clone(),
-            snapshot.identity.user_id.clone(),
-        );
-        if let Some(existing) = seen.insert(principal, account.key.clone()) {
-            bail!(
-                "注册表中账号 '{}' 与 '{}' 对应同一个 ChatGPT 用户和工作区，无法安全确定刷新所有权；请先删除重复账号并重新添加",
-                existing,
-                account.key
-            );
-        }
-    }
-    Ok(())
-}
-
-fn extract_profile_arg(codex_args: &[String]) -> Result<Option<String>> {
-    let mut i = 0usize;
-    let mut profile = None;
-    while i < codex_args.len() {
-        let arg = &codex_args[i];
-        if arg == "--" {
-            break;
-        }
-        if arg == "-p" || arg == "--profile" {
-            let value = codex_args
-                .get(i + 1)
-                .ok_or_else(|| anyhow::anyhow!("Codex profile 选项缺少参数值"))?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
-                bail!("Codex profile 参数无效");
-            }
-            profile = Some(trimmed.to_string());
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--profile=")
-            .or_else(|| arg.strip_prefix("-p").filter(|v| !v.is_empty()))
-        {
-            let trimmed = value.trim();
-            if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
-                bail!("Codex profile 参数无效");
-            }
-            profile = Some(trimmed.to_string());
-        }
-        i += 1;
-    }
-    Ok(profile)
-}
-
-fn sensitive_config_override(value: &str) -> bool {
-    let key = value.split('=').next().unwrap_or(value).trim();
-    let key = key.trim_matches(|c| c == '"' || c == '\'');
-    sensitive_key(key)
-}
-
-fn sensitive_key(key: &str) -> bool {
-    let normalized = key.trim().trim_matches(|c| c == '"' || c == '\'');
-    let root = normalized
-        .split(['.', '[', ':'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    matches!(
-        root,
-        "profile"
-            | "profiles"
-            | "model_provider"
-            | "model_providers"
-            | "chatgpt_base_url"
-            | "openai_base_url"
-            | "cli_auth_credentials_store"
-            | "forced_login_method"
-            | "forced_chatgpt_workspace_id"
-            | "openai_api_key"
-            | "api_key"
-            | "bearer_token"
-            | "experimental_bearer_token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "auth_token"
-            | "tokens"
-    )
 }
 
 fn validate_refresh_endpoint(endpoint: &str, client_id: &str) -> Result<()> {
@@ -1368,7 +1044,6 @@ fn build_codex_command_with_env(
     }
     command
         .env("CODEX_HOME", &options.codex_home)
-        .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1")
         .current_dir(&options.working_dir);
     command
 }
@@ -1416,72 +1091,6 @@ async fn check_codex_version(options: &CodexRunOptions) -> Result<(u64, u64, u64
         );
     }
     Ok(actual)
-}
-
-fn validate_workspace_selection(value: &Value, expected_account_id: &str) -> Result<()> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let allowed = match value {
-        Value::String(workspace) => vec![workspace.as_str()],
-        Value::Array(values) => {
-            let mut workspaces = Vec::with_capacity(values.len());
-            for value in values {
-                let Some(workspace) = value.as_str() else {
-                    bail!("forced_chatgpt_workspace_id 配置格式无效");
-                };
-                workspaces.push(workspace);
-            }
-            workspaces
-        }
-        _ => bail!("forced_chatgpt_workspace_id 配置格式无效"),
-    };
-    if allowed.iter().any(|workspace| workspace.is_empty()) {
-        bail!("forced_chatgpt_workspace_id 配置包含空工作区");
-    }
-    if !allowed.contains(&expected_account_id) {
-        bail!(
-            "forced_chatgpt_workspace_id 与所选账号的个人/Team 工作区不匹配；请使用匹配的 profile 或更新配置"
-        );
-    }
-    Ok(())
-}
-
-fn validate_config(config: &Value, expected_account_id: &str) -> Result<()> {
-    if !config.is_object() {
-        bail!("missing effective Codex configuration");
-    }
-    if !config["model_provider"].is_null() && config["model_provider"] != "openai" {
-        bail!("unsupported model_provider for isolated ChatGPT session");
-    }
-    if config["cli_auth_credentials_store"] != "ephemeral" {
-        bail!("isolated Codex session requires cli_auth_credentials_store=\"ephemeral\"");
-    }
-    // 自定义 provider 定义本身不危险；只拒绝覆盖内置 openai provider。
-    // profile / thread 中仍由 changes_auth_routing 阻止实际切换到其他 provider。
-    if !config["model_providers"]["openai"].is_null() {
-        bail!("isolated Codex session does not allow overriding model_providers.openai");
-    }
-    if !matches!(
-        config["chatgpt_base_url"].as_str(),
-        Some("https://chatgpt.com/backend-api") | Some("https://chatgpt.com/backend-api/")
-    ) {
-        bail!("isolated Codex session requires the official OpenAI ChatGPT backend");
-    }
-    if !matches!(
-        config["openai_base_url"].as_str(),
-        None | Some("https://api.openai.com/v1") | Some("https://api.openai.com/v1/")
-    ) {
-        bail!("isolated Codex session requires the official OpenAI API base URL");
-    }
-    if !matches!(
-        config["forced_login_method"].as_str(),
-        None | Some("chatgpt")
-    ) {
-        bail!("isolated Codex session requires ChatGPT login");
-    }
-    validate_workspace_selection(&config["forced_chatgpt_workspace_id"], expected_account_id)?;
-    Ok(())
 }
 
 struct Rpc {
@@ -1782,8 +1391,6 @@ fn coding_command_from_base(mut command: Command) -> Command {
     // `app-server` 会直接拒绝它；profile 由 TUI 在本地加载，并通过
     // thread/start、thread/resume、thread/fork 的参数传给 app-server。
     command.args(["-c", "cli_auth_credentials_store=\"ephemeral\""]);
-    // 0.179 与 0.180 均支持该功能及配置项；显式开启，避免跨账号恢复线程。
-    command.args(["-c", "features.cli_resume_account_check=true"]);
     command.args(["app-server", "--stdio"]);
     command
 }
@@ -1855,261 +1462,6 @@ fn request_id(frame: &Value) -> Result<Value> {
 }
 
 #[cfg(unix)]
-fn id_key(id: &Value) -> String {
-    id.to_string()
-}
-
-#[cfg(any(unix, test))]
-fn blocked_client_method(method: &str) -> Option<&'static str> {
-    if method == "thread/attachmentOwner/list" {
-        return Some("隔离会话不能查询全库附件归属，以免暴露其他账号的历史线程");
-    }
-    if matches!(
-        method,
-        "loginAccount"
-            | "getAuthStatus"
-            | "account/chatgptAuthTokens/refresh"
-            | "initialize"
-            | "account/workspace/switch"
-            | "account/workspace/switch/start"
-    ) || method.starts_with("account/login/")
-        || method.starts_with("account/bedrock/")
-        || method.starts_with("account/gcp/")
-        || method.starts_with("account/gatewayOAuth/")
-    {
-        return Some("认证由 ags codex run 管理；如需切换账号请退出并运行 ags codex run <账号>");
-    }
-    if method == "account/logout" {
-        return Some("隔离会话不会注销已保存账号；请退出后使用 ags codex switch 或 ags codex rm");
-    }
-    if method.starts_with("accountSession/") {
-        return Some("隔离会话禁止添加、列出或切换其他 ChatGPT 账号会话");
-    }
-    if method.starts_with("account/workspace/") {
-        return Some("隔离会话禁止切换所选 ChatGPT 工作区或认证路由");
-    }
-    None
-}
-
-#[cfg(any(unix, test))]
-fn frame_requests_foreign_history(frame: &Value) -> bool {
-    if frame.get("method").and_then(Value::as_str) != Some("thread/start") {
-        return false;
-    }
-    let params = &frame["params"];
-    params.get("history").is_some_and(|value| !value.is_null())
-        || params
-            .get("path")
-            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
-        || params
-            .get("historyMode")
-            .is_some_and(|value| value.as_str() == Some("resume"))
-}
-
-#[cfg(any(unix, test))]
-fn request_thread_id(frame: &Value) -> Option<&str> {
-    let params = frame.get("params")?;
-    ["threadId", "thread_id", "conversationId", "conversation_id"]
-        .into_iter()
-        .find_map(|key| params.get(key).and_then(Value::as_str))
-        .filter(|value| !value.is_empty())
-}
-
-#[cfg(any(unix, test))]
-fn changes_auth_routing(method: &str, params: &Value) -> bool {
-    match method {
-        "modelProvider/config/write"
-        | "modelProvider/default/set"
-        | "externalAgentConfig/import" => true,
-        "config/value/write" => sensitive_key(params["keyPath"].as_str().unwrap_or("")),
-        "config/batchWrite" => params["edits"].as_array().is_some_and(|edits| {
-            edits
-                .iter()
-                .any(|edit| sensitive_key(edit["keyPath"].as_str().unwrap_or("")))
-        }),
-        "thread/start" | "thread/resume" | "thread/fork" => {
-            (!params["modelProvider"].is_null() && params["modelProvider"] != "openai")
-                || params["config"]
-                    .as_object()
-                    .is_some_and(|config| config.keys().any(|key| sensitive_key(key)))
-        }
-        _ => false,
-    }
-}
-
-#[cfg(any(unix, test))]
-fn force_current_account_only(method: &str, frame: &mut Value) -> bool {
-    if !matches!(
-        method,
-        "thread/list" | "thread/search" | "thread/search/stream"
-    ) {
-        return true;
-    }
-    match frame.get_mut("params") {
-        Some(Value::Object(params)) => {
-            params.insert("currentAccountOnly".to_string(), json!(true));
-            true
-        }
-        Some(Value::Null) | None => {
-            frame["params"] = json!({"currentAccountOnly": true});
-            true
-        }
-        _ => false,
-    }
-}
-
-#[cfg(unix)]
-async fn private_request(
-    coding: &mut Rpc,
-    coordinator: &RefreshCoordinator<'_>,
-    method: &str,
-    params: Value,
-) -> Result<Option<Value>> {
-    let id = coding.next_id();
-    coding
-        .send(json!({"id": id, "method": method, "params": params}))
-        .await?;
-    timeout(RPC_TIMEOUT, async {
-        loop {
-            let frame = coding.recv_live().await?;
-            if frame.get("method").and_then(Value::as_str)
-                == Some("account/chatgptAuthTokens/refresh")
-            {
-                handle_refresh_request(coding, coordinator, frame).await?;
-                continue;
-            }
-            if frame.get("method").is_none() && frame.get("id") == Some(&id) {
-                if frame.get("error").is_some() {
-                    return Ok(None);
-                }
-                return frame
-                    .get("result")
-                    .cloned()
-                    .map(Some)
-                    .ok_or_else(|| anyhow!("invalid private app-server response"));
-            }
-            coding.defer(frame)?;
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("private app-server request timed out"))?
-}
-
-#[cfg(unix)]
-async fn thread_config_supported(
-    coding: &mut Rpc,
-    coordinator: &RefreshCoordinator<'_>,
-    method: &str,
-    params: &Value,
-) -> Result<bool> {
-    let stored_thread;
-    let cwd = if matches!(method, "thread/resume" | "thread/fork") {
-        if params["path"].as_str().is_some_and(|path| !path.is_empty())
-            || params.get("history").is_some_and(|value| !value.is_null())
-        {
-            return Ok(false);
-        }
-        let Some(thread_id) = params["threadId"].as_str() else {
-            return Ok(false);
-        };
-        stored_thread = match read_accessible_thread(coding, coordinator, thread_id).await? {
-            Some(thread) => thread,
-            None => return Ok(false),
-        };
-        params["cwd"]
-            .as_str()
-            .or_else(|| stored_thread["cwd"].as_str())
-    } else {
-        params["cwd"].as_str()
-    };
-    let Some(cwd) = cwd else {
-        return Ok(method == "thread/start");
-    };
-    let Some(config) = private_request(
-        coding,
-        coordinator,
-        "config/read",
-        json!({"includeLayers": false, "cwd": cwd}),
-    )
-    .await?
-    else {
-        return Ok(false);
-    };
-    Ok(validate_config(&config["config"], &coordinator.identity().account_id).is_ok())
-}
-
-#[cfg(unix)]
-async fn read_accessible_thread(
-    coding: &mut Rpc,
-    coordinator: &RefreshCoordinator<'_>,
-    thread_id: &str,
-) -> Result<Option<Value>> {
-    let Some(stored) = private_request(
-        coding,
-        coordinator,
-        "thread/read",
-        json!({"threadId": thread_id, "includeTurns": false}),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let thread = stored["thread"].clone();
-    if thread["modelProvider"].as_str() != Some("openai")
-        || !thread_owner_allowed(&thread, coordinator.identity())
-    {
-        return Ok(None);
-    }
-    Ok(Some(thread))
-}
-
-/// 验证待恢复/fork 的线程属于当前账号。
-///
-/// Codex 的 `cli_resume_account_check` 只覆盖带 creator 标记的 resume，且依赖客户端名；
-/// 这里直接检查 thread/read 返回的 rollout 元数据，对 fork 与旧无标记线程默认显式拒绝。
-#[cfg(unix)]
-fn thread_owner_allowed(thread: &Value, identity: &CodexIdentity) -> bool {
-    const MAX_ROLLOUT_META_BYTES: u64 = 1024 * 1024;
-    let Some(path) = thread["path"].as_str().filter(|path| !path.is_empty()) else {
-        // 未落盘的 ephemeral 线程只可能由当前 app-server 的本次账号会话创建。
-        return thread["ephemeral"].as_bool() == Some(true);
-    };
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    use std::io::{BufRead, Read};
-    let mut reader = std::io::BufReader::new(file).take(MAX_ROLLOUT_META_BYTES);
-    let mut first_line = Vec::new();
-    if reader.read_until(b'\n', &mut first_line).is_err() || first_line.is_empty() {
-        return false;
-    }
-    if first_line.len() as u64 == MAX_ROLLOUT_META_BYTES && !first_line.ends_with(b"\n") {
-        return false;
-    }
-    let Ok(line) = serde_json::from_slice::<Value>(&first_line) else {
-        return false;
-    };
-    if line["type"].as_str() != Some("session_meta") {
-        return false;
-    }
-    let payload = &line["payload"];
-    let Some(creator_user) = payload["creator_user_id"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
-    let Some(creator_account) = payload["creator_account_id"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
-    // user id 与 workspace/account id 缺一不可；归属标记不完整的历史线程不会恢复。
-    creator_user == identity.user_id && creator_account == identity.account_id
-}
-
-#[cfg(unix)]
 async fn handle_refresh_request(
     coding: &mut Rpc,
     coordinator: &RefreshCoordinator<'_>,
@@ -2142,93 +1494,20 @@ async fn handle_refresh_request(
 async fn initialize_coding(
     coding: &mut Rpc,
     coordinator: &RefreshCoordinator<'_>,
-    working_dir: &Path,
-    mut params: Value,
+    params: Value,
 ) -> Result<Value> {
-    if !params.is_object() {
-        bail!("invalid Codex TUI initialize params");
-    }
-    if params.get("capabilities").is_none_or(Value::is_null) {
-        params["capabilities"] = json!({});
-    }
-    if !params["capabilities"].is_object() {
-        bail!("invalid Codex TUI capabilities");
-    }
-    params["capabilities"]["experimentalApi"] = json!(true);
     let initialized = coding.initialize(params).await?;
-    let config = coding
-        .request(
-            "config/read",
-            json!({"includeLayers": false, "cwd": working_dir}),
-        )
-        .await?;
-    validate_config(&config["config"], &coordinator.identity().account_id)?;
     let login_params = coordinator.login_params().await;
     let login = coding.request("account/login/start", login_params).await?;
     if login["type"].as_str() != Some("chatgptAuthTokens") {
         bail!("Codex app-server did not accept isolated ChatGPT credentials");
     }
-    let account = coding
-        .request("account/read", json!({"refreshToken": false}))
-        .await?;
-    validate_actual_account(&account, coordinator.identity())?;
     Ok(initialized)
-}
-
-#[cfg(unix)]
-fn validate_actual_account(response: &Value, expected: &CodexIdentity) -> Result<()> {
-    let account = response
-        .get("account")
-        .filter(|value| !value.is_null())
-        .ok_or_else(|| anyhow!("Codex app-server 未报告已登录账号"))?;
-    if account["type"].as_str() != Some("chatgpt") {
-        bail!("Codex app-server 实际登录账号不是 ChatGPT 账号");
-    }
-    if let Some(email) = account["email"].as_str().filter(|value| !value.is_empty()) {
-        if let Some(expected_email) = expected.email.as_deref().filter(|value| !value.is_empty()) {
-            if !email.eq_ignore_ascii_case(expected_email) {
-                bail!("Codex app-server 实际登录邮箱与所选账号不一致");
-            }
-        }
-    }
-    if let Some(plan) = account["planType"]
-        .as_str()
-        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
-    {
-        if let Some(expected_plan) = expected.plan_type.as_deref() {
-            if !plans_equivalent(plan, expected_plan) {
-                bail!("Codex app-server 实际登录计划与所选账号不一致");
-            }
-        }
-    }
-    if let Some(actual_user_id) = response
-        .get("userId")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
-        if actual_user_id != expected.user_id {
-            bail!("Codex app-server 实际用户身份与所选账号不一致");
-        }
-    }
-    if let Some(routing) = response.get("workspaceRouting") {
-        if let Some(actual_account_id) = routing
-            .get("chatgptAccountId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            if actual_account_id != expected.account_id {
-                bail!("Codex app-server 实际工作区身份与所选账号不一致");
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
 struct PendingClientRequest {
     original_id: Value,
-    method: String,
-    thread_id: Option<String>,
 }
 
 #[cfg(unix)]
@@ -2239,165 +1518,51 @@ async fn run_bridge_loop(
 ) -> Result<()> {
     let mut client_requests: HashMap<String, PendingClientRequest> = HashMap::new();
     let mut server_requests: HashSet<String> = HashSet::new();
-    let mut owned_threads: HashSet<String> = HashSet::new();
     loop {
         tokio::select! {
             frame = read_ui(&mut socket) => {
-                let Some(mut frame) = frame? else { return Ok(()); };
-                if let Some(method) = frame.get("method").and_then(Value::as_str).map(str::to_owned) {
-                    if let Some(message) = blocked_client_method(&method) {
-                        if frame.get("id").is_some() {
-                            let id = request_id(&frame)?;
-                            write_ui(&mut socket, rpc_error(id, message)).await?;
-                        }
-                        continue;
-                    }
-                    if changes_auth_routing(&method, &frame["params"]) {
-                        if frame.get("id").is_some() {
-                            let id = request_id(&frame)?;
-                            write_ui(
-                                &mut socket,
-                                rpc_error(id, "隔离会话禁止修改认证或 Provider 路由；请在其他位置配置 profile/provider"),
-                            ).await?;
-                        }
-                        continue;
-                    }
-                    if !force_current_account_only(&method, &mut frame) {
-                        if frame.get("id").is_some() {
-                            let id = request_id(&frame)?;
-                            write_ui(
-                                &mut socket,
-                                rpc_error(id, "thread list/search params must be an object"),
-                            )
-                            .await?;
-                        }
-                        continue;
-                    }
-                    if frame_requests_foreign_history(&frame) {
-                        if frame.get("id").is_some() {
-                            let id = request_id(&frame)?;
-                            write_ui(
-                                &mut socket,
-                                rpc_error(
-                                    id,
-                                    "隔离会话禁止通过 history/path/historyMode 注入或恢复跨账号历史；请使用 thread/resume 或 thread/fork",
-                                ),
-                            )
-                            .await?;
-                        }
-                        continue;
-                    }
-                    let requested_thread_id =
-                        request_thread_id(&frame).map(str::to_owned);
-                    if matches!(method.as_str(), "thread/start" | "thread/resume" | "thread/fork") {
-                        if !thread_config_supported(coding, coordinator, &method, &frame["params"]).await? {
-                            if frame.get("id").is_some() {
-                                let id = request_id(&frame)?;
-                                write_ui(
-                                    &mut socket,
-                                    rpc_error(
-                                        id,
-                                        "无法验证该 thread 属于所选账号，或 thread/profile/provider 配置不受支持；已拒绝恢复、fork 或启动（跨账号历史不会发送）",
-                                    ),
-                                ).await?;
-                            }
-                            continue;
-                        }
-                    } else if let Some(ref thread_id) = requested_thread_id {
-                        if !owned_threads.contains(thread_id) {
-                            if read_accessible_thread(coding, coordinator, thread_id).await?.is_none() {
-                                if frame.get("id").is_some() {
-                                    let id = request_id(&frame)?;
-                                    write_ui(
-                                        &mut socket,
-                                        rpc_error(
-                                            id,
-                                            "无法验证该 thread 属于所选账号；已拒绝读取或操作跨账号历史",
-                                        ),
-                                    ).await?;
-                                }
-                                continue;
-                            }
-                            owned_threads.insert(thread_id.clone());
-                        }
-                    }
-                    if frame.get("id").is_some() {
-                        let original_id = request_id(&frame)?;
-                        if client_requests
-                            .values()
-                            .any(|request| request.original_id == original_id)
-                        {
-                            bail!("duplicate Codex TUI request ID");
-                        }
-                        if client_requests.len() >= MAX_PENDING {
-                            bail!("too many pending Codex TUI requests");
-                        }
-                        let upstream_id = coding.next_id();
-                        client_requests.insert(
-                            id_key(&upstream_id),
-                            PendingClientRequest {
-                                original_id,
-                                method,
-                                thread_id: requested_thread_id.clone(),
-                            },
-                        );
-                        frame["id"] = upstream_id;
-                    }
+                let Some(frame) = frame? else { return Ok(()); };
+                let mut frame = frame;
+                if frame.get("method").is_some() && frame.get("id").is_some() {
+                    let original_id = request_id(&frame)?;
+                    let upstream_id = coding.next_id();
+                    client_requests.insert(
+                        upstream_id.to_string(),
+                        PendingClientRequest { original_id },
+                    );
+                    frame["id"] = upstream_id;
+                    coding.send(frame).await?;
+                } else if frame.get("method").is_some() {
                     coding.send(frame).await?;
                 } else {
                     let id = request_id(&frame)?;
-                    let key = id_key(&id);
-                    if server_requests.remove(&key) {
+                    if server_requests.remove(&id.to_string()) {
                         coding.send(frame).await?;
                     }
-                    // 已解决或未知的 server request 响应安全忽略，不能仅因
-                    // ID 与上游请求碰巧相同就转发给 app-server。
                 }
             }
             frame = coding.recv() => {
                 let mut frame = frame?;
-                if let Some(method) = frame.get("method").and_then(Value::as_str).map(str::to_owned) {
+                if let Some(method) = frame.get("method").and_then(Value::as_str) {
                     if method == "account/chatgptAuthTokens/refresh" {
                         handle_refresh_request(coding, coordinator, frame).await?;
                         continue;
                     }
                     if frame.get("id").is_some() {
                         let id = request_id(&frame)?;
-                        if server_requests.len() >= MAX_PENDING {
-                            bail!("too many pending app-server requests");
-                        }
-                        if !server_requests.insert(id_key(&id)) {
-                            bail!("duplicate app-server request ID");
-                        }
+                        server_requests.insert(id.to_string());
                     }
                     if method == "serverRequest/resolved" {
                         if let Some(request_id) = frame["params"].get("requestId") {
-                            server_requests.remove(&id_key(request_id));
+                            server_requests.remove(&request_id.to_string());
                         }
                     }
                     write_ui(&mut socket, frame).await?;
                 } else {
                     let id = request_id(&frame)?;
                     let pending = client_requests
-                        .remove(&id_key(&id))
+                        .remove(&id.to_string())
                         .ok_or_else(|| anyhow!("unknown app-server response ID"))?;
-                    if frame.get("error").is_none()
-                        && matches!(
-                            pending.method.as_str(),
-                            "thread/start" | "thread/resume" | "thread/fork" | "thread/read"
-                        )
-                    {
-                        if let Some(thread_id) = frame
-                            .pointer("/result/thread/id")
-                            .and_then(Value::as_str)
-                            .filter(|value| !value.is_empty())
-                        {
-                            owned_threads.insert(thread_id.to_string());
-                        }
-                        if let Some(requested) = pending.thread_id {
-                            owned_threads.insert(requested);
-                        }
-                    }
                     frame["id"] = pending.original_id;
                     write_ui(&mut socket, frame).await?;
                 }
@@ -2411,7 +1576,6 @@ async fn run_bridge(
     mut socket: UiSocket,
     coding: &mut Rpc,
     coordinator: &RefreshCoordinator<'_>,
-    working_dir: &Path,
 ) -> Result<()> {
     let initialize = timeout(RPC_TIMEOUT, read_ui(&mut socket))
         .await
@@ -2425,7 +1589,7 @@ async fn run_bridge(
         .get("params")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let startup = initialize_coding(coding, coordinator, working_dir, params).await;
+    let startup = initialize_coding(coding, coordinator, params).await;
     let result = match startup {
         Ok(result) => result,
         Err(error) => {
@@ -2578,7 +1742,7 @@ async fn run_isolated_bridge(
         }
     };
 
-    let bridge_result = run_bridge(socket, &mut coding, coordinator, &options.working_dir).await;
+    let bridge_result = run_bridge(socket, &mut coding, coordinator).await;
     let tui_exit = wait_or_kill_tui(&mut tui, bridge_result.is_err()).await;
     let shutdown_result = coding.shutdown().await;
     match bridge_result {
@@ -2608,6 +1772,7 @@ mod tests {
     use super::*;
     use crate::crypto::env::EnvCryptoProvider;
     use crate::vault::{Account, Store};
+    use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
@@ -2708,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_identity_mismatch_and_personal_identity_are_explicit() {
+    fn credential_snapshot_describes_personal_identity() {
         let account_id = "synthetic-personal-account";
         let user_id = "synthetic-user";
         let email = "synthetic-personal@example.invalid";
@@ -2729,123 +1894,6 @@ mod tests {
             .identity
             .describe_for_display(&synthetic_account("codex:synthetic-user", email));
         assert!(display.contains("Personal"));
-
-        let wrong_account = synthetic_account("codex:synthetic-user", "different@example.invalid");
-        let error = validate_registry_match(&wrong_account, &snapshot.identity).unwrap_err();
-        assert!(error.to_string().contains("does not match registry"));
-        assert!(!error.to_string().contains(&access));
-    }
-
-    #[test]
-    fn challenge_args_reject_remote_auth_overrides_and_force_account_history_scope() {
-        validate_codex_args(&[
-            "-p".to_string(),
-            "team".to_string(),
-            "resume".to_string(),
-            "--last".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(
-            extract_profile_arg(&["--profile=team".to_string(), "resume".to_string(),])
-                .unwrap()
-                .as_deref(),
-            Some("team")
-        );
-
-        for args in [
-            vec!["--remote".to_string(), "unix:///tmp/other".to_string()],
-            vec![
-                "--remote-auth-token-env".to_string(),
-                "OTHER_TOKEN".to_string(),
-            ],
-            vec![
-                "-c".to_string(),
-                "cli_auth_credentials_store=\"file\"".to_string(),
-            ],
-            vec![
-                "--config".to_string(),
-                "forced_chatgpt_workspace_id=\"other-workspace\"".to_string(),
-            ],
-            vec!["app-server".to_string()],
-            vec!["login".to_string()],
-            vec!["doctor".to_string()],
-            vec!["update".to_string()],
-            vec!["exec".to_string(), "synthetic prompt".to_string()],
-            vec!["--cloud".to_string(), "synthetic prompt".to_string()],
-        ] {
-            assert!(
-                validate_codex_args(&args).is_err(),
-                "args should be rejected: {args:?}"
-            );
-        }
-        validate_codex_args(&["fork".to_string(), "--last".to_string()]).unwrap();
-
-        assert!(blocked_client_method("account/logout").is_some());
-        assert!(blocked_client_method("accountSession/switch").is_some());
-        assert!(blocked_client_method("account/login/start").is_some());
-        assert!(blocked_client_method("thread/attachmentOwner/list").is_some());
-        assert!(changes_auth_routing(
-            "config/value/write",
-            &json!({"keyPath": "model_provider"})
-        ));
-        assert!(changes_auth_routing(
-            "thread/start",
-            &json!({"modelProvider": "custom"})
-        ));
-        assert!(changes_auth_routing(
-            "thread/start",
-            &json!({"config": {"forced_login_method": "api"}})
-        ));
-        for method in [
-            "modelProvider/config/write",
-            "modelProvider/default/set",
-            "externalAgentConfig/import",
-        ] {
-            assert!(changes_auth_routing(method, &json!({})));
-        }
-        for key in [
-            "openai_api_key",
-            "tokens.access_token",
-            "model_providers.openai.base_url",
-            "profiles.custom.model_provider",
-        ] {
-            assert!(changes_auth_routing(
-                "config/value/write",
-                &json!({"keyPath": key})
-            ));
-        }
-        assert!(!changes_auth_routing(
-            "thread/start",
-            &json!({"model": "gpt-5", "modelProvider": "openai"})
-        ));
-        assert!(!changes_auth_routing(
-            "config/value/write",
-            &json!({"keyPath": "model_reasoning_effort", "value": "high"})
-        ));
-
-        for method in ["thread/list", "thread/search", "thread/search/stream"] {
-            let mut frame = json!({"id": 1, "method": method, "params": {}});
-            assert!(force_current_account_only(method, &mut frame));
-            assert_eq!(frame["params"]["currentAccountOnly"], true);
-        }
-        let mut bad = json!({"id": 1, "method": "thread/list", "params": [1, 2]});
-        assert!(!force_current_account_only("thread/list", &mut bad));
-        let mut unrelated = json!({"id": 1, "method": "account/read", "params": []});
-        assert!(force_current_account_only("account/read", &mut unrelated));
-        assert_eq!(unrelated["params"], json!([]));
-    }
-
-    #[test]
-    fn validate_config_allows_named_providers_but_rejects_openai_override() {
-        let mut config = valid_isolated_config();
-        config["model_providers"] = json!({
-            "custom": {"name": "Custom", "base_url": "https://api.example.invalid/v1"}
-        });
-        validate_config(&config, "synthetic-account").unwrap();
-
-        config["model_providers"]["openai"] = json!({"base_url": "https://other.invalid/v1"});
-        let error = validate_config(&config, "synthetic-account").unwrap_err();
-        assert!(error.to_string().contains("model_providers.openai"));
     }
 
     #[test]
@@ -2953,9 +2001,6 @@ mod tests {
         assert!(args
             .iter()
             .any(|arg| arg == "cli_auth_credentials_store=\"ephemeral\""));
-        assert!(args
-            .iter()
-            .any(|arg| arg == "features.cli_resume_account_check=true"));
         assert!(args.iter().any(|arg| arg == "app-server"));
         assert!(args.iter().any(|arg| arg == "--stdio"));
 
@@ -2963,12 +2008,6 @@ mod tests {
         assert_eq!(
             coding_env.get(std::ffi::OsStr::new("CODEX_HOME")),
             Some(&Some(codex_home.as_os_str()))
-        );
-        assert_eq!(
-            coding_env.get(std::ffi::OsStr::new(
-                "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
-            )),
-            Some(&Some(std::ffi::OsStr::new("1")))
         );
         for removed in [
             "AGS_HOME",
@@ -3026,78 +2065,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn thread_owner_verification_rejects_cross_account_and_untagged_rollouts() {
-        let dir = tempdir().unwrap();
-        let identity = synthetic_jwt_identity("acct-a", "user-a");
-        let write_meta = |name: &str, payload: Value| -> PathBuf {
-            let path = dir.path().join(name);
-            let line = json!({"timestamp": "2026-01-01T00:00:00Z", "type": "session_meta", "payload": payload});
-            fs::write(&path, format!("{line}\n{{\"type\":\"ignored\"}}\n")).unwrap();
-            path
-        };
-        let matching = write_meta(
-            "matching.jsonl",
-            json!({"creator_user_id": "user-a", "creator_account_id": "acct-a"}),
-        );
-        let other_account = write_meta(
-            "other-account.jsonl",
-            json!({"creator_user_id": "user-a", "creator_account_id": "acct-b"}),
-        );
-        let other_user = write_meta(
-            "other-user.jsonl",
-            json!({"creator_user_id": "user-b", "creator_account_id": "acct-a"}),
-        );
-        let untagged = write_meta("untagged.jsonl", json!({"account_scoped": false}));
-        let malformed = dir.path().join("malformed.jsonl");
-        fs::write(&malformed, b"not-json\n").unwrap();
-        let wrong_record_type = dir.path().join("wrong-record-type.jsonl");
-        let impostor = json!({
-            "timestamp": "2026-01-01T00:00:00Z",
-            "type": "response_item",
-            "payload": {"creator_user_id": "user-a", "creator_account_id": "acct-a"}
-        });
-        fs::write(&wrong_record_type, format!("{impostor}\n")).unwrap();
-        let user_only = write_meta("user-only.jsonl", json!({"creator_user_id": "user-a"}));
-        let account_only = write_meta(
-            "account-only.jsonl",
-            json!({"creator_account_id": "acct-a"}),
-        );
-
-        assert!(thread_owner_allowed(
-            &json!({"path": matching, "ephemeral": false}),
-            &identity
-        ));
-        for path in [
-            other_account,
-            other_user,
-            untagged,
-            malformed,
-            wrong_record_type,
-            user_only,
-            account_only,
-        ] {
-            assert!(
-                !thread_owner_allowed(&json!({"path": path, "ephemeral": false}), &identity),
-                "thread should be rejected: {}",
-                path.display()
-            );
-        }
-        assert!(!thread_owner_allowed(
-            &json!({"path": dir.path().join("missing"), "ephemeral": false}),
-            &identity
-        ));
-        assert!(!thread_owner_allowed(
-            &json!({"path": null, "ephemeral": false}),
-            &identity
-        ));
-        assert!(thread_owner_allowed(
-            &json!({"path": null, "ephemeral": true}),
-            &identity
-        ));
-    }
-
-    #[cfg(unix)]
     fn synthetic_jwt_identity(account_id: &str, user_id: &str) -> CodexIdentity {
         let token = synthetic_jwt(account_id, user_id, "synthetic@example.invalid", "team");
         let parsed = parse_jwt_identity(&token, "access_token").unwrap();
@@ -3124,19 +2091,6 @@ mod tests {
         tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
     #[cfg(unix)]
     type PeerWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
-
-    #[cfg(unix)]
-    fn valid_isolated_config() -> Value {
-        json!({
-            "model_provider": null,
-            "model_providers": {},
-            "cli_auth_credentials_store": "ephemeral",
-            "chatgpt_base_url": "https://chatgpt.com/backend-api/",
-            "openai_base_url": null,
-            "forced_login_method": null,
-            "forced_chatgpt_workspace_id": null,
-        })
-    }
 
     #[cfg(unix)]
     async fn bridge_socket_pair() -> (TestUi, UiSocket) {
@@ -3231,15 +2185,12 @@ mod tests {
         access_token: &str,
         account_id: &str,
         plan_type: &str,
-        working_dir: &Path,
     ) {
         let initialize = peer_expect(reader).await;
         assert_eq!(initialize["method"], "initialize");
         assert_eq!(initialize["params"]["clientInfo"]["name"], "codex-tui");
-        assert_eq!(
-            initialize["params"]["capabilities"]["experimentalApi"],
-            true
-        );
+        assert_eq!(initialize["params"]["capabilities"]["other"], true);
+        assert!(initialize["params"]["capabilities"]["experimentalApi"].is_null());
         peer_send(
             writer,
             json!({"id": initialize["id"], "result": {"userAgent": "synthetic-app-server"}}),
@@ -3248,22 +2199,6 @@ mod tests {
 
         let initialized = peer_expect(reader).await;
         assert_eq!(initialized["method"], "initialized");
-
-        let config = peer_expect(reader).await;
-        assert_eq!(config["method"], "config/read");
-        assert_eq!(config["params"]["includeLayers"], false);
-        assert_eq!(
-            config["params"]["cwd"],
-            Value::String(working_dir.to_string_lossy().into_owned())
-        );
-        peer_send(
-            writer,
-            json!({
-                "id": config["id"],
-                "result": {"config": valid_isolated_config(), "origins": {}, "layers": null}
-            }),
-        )
-        .await;
 
         let login = peer_expect(reader).await;
         assert_eq!(login["method"], "account/login/start");
@@ -3276,30 +2211,10 @@ mod tests {
             json!({"id": login["id"], "result": {"type": "chatgptAuthTokens"}}),
         )
         .await;
-
-        let account = peer_expect(reader).await;
-        assert_eq!(account["method"], "account/read");
-        assert_eq!(account["params"]["refreshToken"], false);
-        peer_send(
-            writer,
-            json!({
-                "id": account["id"],
-                "result": {
-                    "account": {
-                        "type": "chatgpt",
-                        "email": "synthetic@example.invalid",
-                        "planType": plan_type
-                    },
-                    "requiresOpenaiAuth": true,
-                    "userId": "synthetic-user"
-                }
-            }),
-        )
-        .await;
     }
 
     struct SyntheticRefreshFixture {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         store: Store,
         account: Account,
         snapshot: CredentialSnapshot,
@@ -3339,7 +2254,7 @@ mod tests {
         store.write_account(&account.key, &raw, &crypto).unwrap();
         let snapshot = CredentialSnapshot::parse(&raw, Some(&account)).unwrap();
         SyntheticRefreshFixture {
-            dir,
+            _dir: dir,
             store,
             account,
             snapshot,
@@ -3350,41 +2265,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn write_synthetic_rollout(
-        path: &Path,
-        creator_user: Option<&str>,
-        creator_account: Option<&str>,
-    ) {
-        let mut payload = json!({"account_scoped": creator_account.is_some()});
-        if let Some(value) = creator_user {
-            payload["creator_user_id"] = json!(value);
-        }
-        if let Some(value) = creator_account {
-            payload["creator_account_id"] = json!(value);
-        }
-        let line = json!({
-            "timestamp": "2026-01-01T00:00:00Z",
-            "type": "session_meta",
-            "payload": payload,
-        });
-        fs::write(path, format!("{line}\n")).unwrap();
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
-    async fn bridge_enforces_isolated_account_and_thread_ownership() {
+    async fn bridge_forwards_tui_requests_and_injects_only_authentication() {
         let fixture = synthetic_refresh_fixture();
         let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-refresh-key"));
-        let working_dir = fixture.dir.path().join("workspace");
-        fs::create_dir_all(&working_dir).unwrap();
-        let matching_rollout = fixture.dir.path().join("matching-rollout.jsonl");
-        let foreign_rollout = fixture.dir.path().join("foreign-rollout.jsonl");
-        write_synthetic_rollout(
-            &matching_rollout,
-            Some("synthetic-user"),
-            Some("synthetic-account"),
-        );
-        write_synthetic_rollout(&foreign_rollout, Some("other-user"), Some("other-account"));
 
         let coordinator = RefreshCoordinator::new(
             fixture.store.clone(),
@@ -3403,6 +2287,54 @@ mod tests {
         let mut server_lines = BufReader::new(server_read).lines();
 
         let access_token = fixture.old_access.clone();
+        let forwarded = vec![
+            (
+                2,
+                "thread/list",
+                json!({"limit": 5, "currentAccountOnly": false}),
+            ),
+            (3, "account/logout", json!({})),
+            (
+                4,
+                "config/value/write",
+                json!({"keyPath": "model_provider", "value": "other", "mergeStrategy": "replace"}),
+            ),
+            (5, "modelProvider/default/set", json!({"provider": "other"})),
+            (
+                6,
+                "externalAgentConfig/import",
+                json!({"path": "/synthetic"}),
+            ),
+            (7, "thread/start", json!({"modelProvider": "other"})),
+            (8, "thread/list", json!([1, 2])),
+            (
+                9,
+                "thread/resume",
+                json!({"threadId": "x", "path": "/synthetic/other.jsonl"}),
+            ),
+            (
+                10,
+                "thread/resume",
+                json!({"threadId": "foreign", "includeTurns": true}),
+            ),
+            (
+                11,
+                "thread/fork",
+                json!({"threadId": "matching", "path": "/synthetic/other.jsonl"}),
+            ),
+            (
+                12,
+                "thread/read",
+                json!({"threadId": "foreign", "includeTurns": true}),
+            ),
+            (
+                13,
+                "thread/turns/list",
+                json!({"threadId": "matching", "limit": 10}),
+            ),
+            (14, "account/read", json!({})),
+        ];
+        let forwarded_for_ui = forwarded.clone();
         let ui_task = tokio::spawn(async move {
             ui_initialize(&mut ui).await;
 
@@ -3411,117 +2343,17 @@ mod tests {
             assert_eq!(approval["method"], "synthetic/approval");
             ui_send(&mut ui, json!({"id": 41, "result": {"approved": true}})).await;
 
-            ui_send(
-                &mut ui,
-                json!({
-                    "id": 2,
-                    "method": "thread/list",
-                    "params": {"limit": 5, "currentAccountOnly": false}
-                }),
-            )
-            .await;
-            let listed = ui_recv(&mut ui).await;
-            assert_eq!(listed["id"], 2);
-            assert_eq!(listed["result"]["data"], json!([]));
-
-            let blocked = [
-                (3, "account/logout", json!({})),
-                (
-                    4,
-                    "config/value/write",
-                    json!({
-                        "keyPath": "model_provider",
-                        "value": "other",
-                        "mergeStrategy": "replace"
-                    }),
-                ),
-                (5, "modelProvider/default/set", json!({"provider": "other"})),
-                (
-                    6,
-                    "externalAgentConfig/import",
-                    json!({"path": "/synthetic"}),
-                ),
-                (7, "thread/start", json!({"modelProvider": "other"})),
-                (8, "thread/list", json!([1, 2])),
-                (
-                    9,
-                    "thread/resume",
-                    json!({"threadId": "x", "path": "/synthetic/other.jsonl"}),
-                ),
-            ];
-            for (id, method, params) in blocked {
+            for (id, method, params) in forwarded_for_ui {
                 ui_send(
                     &mut ui,
                     json!({"id": id, "method": method, "params": params}),
                 )
                 .await;
-                let rejected = ui_recv(&mut ui).await;
-                assert_eq!(rejected["id"], id);
-                assert!(
-                    rejected["error"]["message"].as_str().is_some(),
-                    "{method} should be rejected"
-                );
-                assert!(!rejected.to_string().contains(&access_token));
+                let response = ui_recv(&mut ui).await;
+                assert_eq!(response["id"], id);
+                assert_eq!(response["result"]["ok"], true);
+                assert!(!response.to_string().contains(&access_token));
             }
-
-            ui_send(
-                &mut ui,
-                json!({"id": 10, "method": "thread/resume", "params": {"threadId": "foreign"}}),
-            )
-            .await;
-            let rejected = ui_recv(&mut ui).await;
-            assert_eq!(rejected["id"], 10);
-            assert!(rejected["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("无法验证该 thread"));
-
-            ui_send(
-                &mut ui,
-                json!({"id": 11, "method": "thread/fork", "params": {"threadId": "matching"}}),
-            )
-            .await;
-            let forked = ui_recv(&mut ui).await;
-            assert_eq!(forked["id"], 11);
-            assert_eq!(forked["result"]["thread"]["id"], "forked-synthetic");
-
-            ui_send(
-                &mut ui,
-                json!({
-                    "id": 12,
-                    "method": "thread/read",
-                    "params": {"threadId": "foreign", "includeTurns": true}
-                }),
-            )
-            .await;
-            let rejected_read = ui_recv(&mut ui).await;
-            assert_eq!(rejected_read["id"], 12);
-            assert!(rejected_read["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("跨账号历史"));
-
-            ui_send(
-                &mut ui,
-                json!({
-                    "id": 13,
-                    "method": "thread/turns/list",
-                    "params": {"threadId": "matching", "limit": 10}
-                }),
-            )
-            .await;
-            let turns = ui_recv(&mut ui).await;
-            assert_eq!(turns["id"], 13);
-            assert_eq!(turns["result"]["data"], json!([]));
-
-            ui_send(
-                &mut ui,
-                json!({"id": 14, "method": "account/read", "params": {}}),
-            )
-            .await;
-            let account = ui_recv(&mut ui).await;
-            assert_eq!(account["id"], 14);
-            assert!(account["result"]["account"].is_null());
             ui.close(None).await.unwrap();
         });
 
@@ -3532,7 +2364,6 @@ mod tests {
                 &fixture.old_access,
                 "synthetic-account",
                 "team",
-                &working_dir,
             )
             .await;
 
@@ -3547,124 +2378,21 @@ mod tests {
                 json!({"id": 41, "result": {"approved": true}})
             );
 
-            let thread_list = peer_expect(&mut server_lines).await;
-            assert_eq!(thread_list["method"], "thread/list");
-            assert_eq!(thread_list["params"]["currentAccountOnly"], true);
-            assert_eq!(thread_list["params"]["limit"], 5);
-            peer_send(
-                &mut server_write,
-                json!({"id": thread_list["id"], "result": {"data": []}}),
-            )
-            .await;
-
-            let read_foreign = peer_expect(&mut server_lines).await;
-            assert_eq!(read_foreign["method"], "thread/read");
-            assert_eq!(read_foreign["params"]["threadId"], "foreign");
-            peer_send(
-                &mut server_write,
-                json!({
-                    "id": read_foreign["id"],
-                    "result": {"thread": {
-                        "id": "foreign",
-                        "modelProvider": "openai",
-                        "cwd": working_dir,
-                        "path": foreign_rollout,
-                        "ephemeral": false
-                    }}
-                }),
-            )
-            .await;
-
-            let read_matching = peer_expect(&mut server_lines).await;
-            assert_eq!(read_matching["method"], "thread/read");
-            assert_eq!(read_matching["params"]["threadId"], "matching");
-            peer_send(
-                &mut server_write,
-                json!({
-                    "id": read_matching["id"],
-                    "result": {"thread": {
-                        "id": "matching",
-                        "modelProvider": "openai",
-                        "cwd": working_dir,
-                        "path": matching_rollout,
-                        "ephemeral": false
-                    }}
-                }),
-            )
-            .await;
-
-            let config = peer_expect(&mut server_lines).await;
-            assert_eq!(config["method"], "config/read");
-            assert_eq!(
-                config["params"]["cwd"],
-                Value::String(working_dir.to_string_lossy().into_owned())
-            );
-            peer_send(
-                &mut server_write,
-                json!({
-                    "id": config["id"],
-                    "result": {
-                        "config": valid_isolated_config(),
-                        "origins": {},
-                        "layers": null
-                    }
-                }),
-            )
-            .await;
-
-            let fork = peer_expect(&mut server_lines).await;
-            assert_eq!(fork["method"], "thread/fork");
-            assert_eq!(fork["params"]["threadId"], "matching");
-            peer_send(
-                &mut server_write,
-                json!({
-                    "id": fork["id"],
-                    "result": {"thread": {"id": "forked-synthetic"}}
-                }),
-            )
-            .await;
-
-            let reject_read_foreign = peer_expect(&mut server_lines).await;
-            assert_eq!(reject_read_foreign["method"], "thread/read");
-            assert_eq!(reject_read_foreign["params"]["threadId"], "foreign");
-            assert_eq!(reject_read_foreign["params"]["includeTurns"], false);
-            peer_send(
-                &mut server_write,
-                json!({
-                    "id": reject_read_foreign["id"],
-                    "result": {"thread": {
-                        "id": "foreign",
-                        "modelProvider": "openai",
-                        "cwd": working_dir,
-                        "path": foreign_rollout,
-                        "ephemeral": false
-                    }}
-                }),
-            )
-            .await;
-
-            let turns = peer_expect(&mut server_lines).await;
-            assert_eq!(turns["method"], "thread/turns/list");
-            assert_eq!(turns["params"]["threadId"], "matching");
-            peer_send(
-                &mut server_write,
-                json!({"id": turns["id"], "result": {"data": []}}),
-            )
-            .await;
-
-            let account = peer_expect(&mut server_lines).await;
-            assert_eq!(account["method"], "account/read");
-            peer_send(
-                &mut server_write,
-                json!({"id": account["id"], "result": {"account": null}}),
-            )
-            .await;
+            // 桥接层不读取、过滤或改写 TUI 的 thread/config/account 请求。
+            for (_, method, expected_params) in forwarded {
+                let request = peer_expect(&mut server_lines).await;
+                assert_eq!(request["method"], method);
+                assert_eq!(request["params"], expected_params);
+                peer_send(
+                    &mut server_write,
+                    json!({"id": request["id"], "result": {"ok": true}}),
+                )
+                .await;
+            }
         };
 
-        let (bridge_result, ()) = tokio::join!(
-            run_bridge(bridge_socket, &mut coding, &coordinator, &working_dir),
-            peer
-        );
+        let (bridge_result, ()) =
+            tokio::join!(run_bridge(bridge_socket, &mut coding, &coordinator), peer);
         bridge_result.unwrap();
         ui_task.await.unwrap();
     }
@@ -3718,9 +2446,6 @@ mod tests {
     async fn bridge_serves_refresh_callback_and_updates_encrypted_store_atomically() {
         let fixture = synthetic_refresh_fixture();
         let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-refresh-key"));
-        let working_dir = fixture.dir.path().join("workspace");
-        fs::create_dir_all(&working_dir).unwrap();
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -3762,7 +2487,6 @@ mod tests {
         let (server_read, mut server_write) = tokio::io::split(coding_server);
         let mut server_lines = BufReader::new(server_read).lines();
 
-        let peer_working_dir = working_dir.clone();
         let ui_task = tokio::spawn(async move {
             ui_initialize(&mut ui).await;
             let refreshed = ui_recv(&mut ui).await;
@@ -3777,7 +2501,6 @@ mod tests {
                 &fixture.old_access,
                 "synthetic-account",
                 "team",
-                &peer_working_dir,
             )
             .await;
             peer_send(
@@ -3805,10 +2528,8 @@ mod tests {
             .await;
         };
 
-        let (bridge_result, ()) = tokio::join!(
-            run_bridge(bridge_socket, &mut coding, &coordinator, &working_dir),
-            peer
-        );
+        let (bridge_result, ()) =
+            tokio::join!(run_bridge(bridge_socket, &mut coding, &coordinator), peer);
         bridge_result.unwrap();
         ui_task.await.unwrap();
         http_server.await.unwrap();
