@@ -1,0 +1,1200 @@
+//! 旧凭据快照到当前安全存储引擎的显式迁移。
+//!
+//! 迁移只处理 Agent Switch 自己的凭据目录：读取所有账号并完成解密校验后，
+//! 使用目标 provider 重新加密并原子替换。旧 plain/unframed 数据不会被继续写入；
+//! 任何无法解密、缺少密钥或目标引擎不可用的情况都会在写入前中止。
+
+use crate::agent::SUPPORTED_AGENT_IDS;
+use crate::archive::{ARCHIVE_MAGIC, RECOVERY_MAGIC};
+use crate::config::load_global_config;
+use crate::crypto::env::EnvCryptoProvider;
+use crate::crypto::plain::MAGIC_PLAIN;
+use crate::crypto::{CryptoManager, CryptoProvider};
+use crate::util::atomic_write;
+use crate::vault::{classify_snapshot, snapshot_aes_scheme, SnapshotFrame, Store};
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationMode {
+    Preview,
+    Apply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMigrationPlan {
+    pub agent: String,
+    pub accounts: usize,
+    pub already_secure: usize,
+    pub needs_migration: usize,
+    pub plaintext: usize,
+    pub unframed: usize,
+    pub legacy_encrypted: usize,
+    pub legacy_encrypted_backups: usize,
+    pub blocked: usize,
+    pub orphan_snapshots: usize,
+    pub missing_snapshots: usize,
+    pub plaintext_backups: usize,
+    pub issues: Vec<String>,
+}
+
+impl AgentMigrationPlan {
+    fn new(agent: impl Into<String>) -> Self {
+        Self {
+            agent: agent.into(),
+            accounts: 0,
+            already_secure: 0,
+            needs_migration: 0,
+            plaintext: 0,
+            unframed: 0,
+            legacy_encrypted: 0,
+            legacy_encrypted_backups: 0,
+            blocked: 0,
+            orphan_snapshots: 0,
+            missing_snapshots: 0,
+            plaintext_backups: 0,
+            issues: Vec::new(),
+        }
+    }
+
+    pub fn has_issues(&self) -> bool {
+        !self.issues.is_empty() || self.blocked > 0 || self.missing_snapshots > 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationPlan {
+    pub target_provider: String,
+    pub target_description: String,
+    pub target_secure: bool,
+    pub agents: Vec<AgentMigrationPlan>,
+    pub total_accounts: usize,
+    pub total_already_secure: usize,
+    pub total_needs_migration: usize,
+    pub total_blocked: usize,
+    pub total_orphan_snapshots: usize,
+    pub total_missing_snapshots: usize,
+    pub total_plaintext_backups: usize,
+    pub total_legacy_encrypted_backups: usize,
+    pub issues: Vec<String>,
+}
+
+impl MigrationPlan {
+    pub fn has_issues(&self) -> bool {
+        !self.issues.is_empty()
+            || self.total_blocked > 0
+            || self.total_missing_snapshots > 0
+            || self.agents.iter().any(AgentMigrationPlan::has_issues)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrationReport {
+    pub plan: MigrationPlan,
+    pub applied: bool,
+    pub migrated_accounts: usize,
+    pub migrated_orphans: usize,
+    pub migrated_backups: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    AlreadySecure,
+    Plaintext,
+    Unframed,
+    LegacyEncrypted,
+}
+
+#[derive(Debug, Clone)]
+struct FileWork {
+    agent: String,
+    path: PathBuf,
+    original: Vec<u8>,
+    kind: SourceKind,
+    plaintext: Option<Vec<u8>>,
+    is_backup: bool,
+    is_orphan: bool,
+}
+
+struct MigrationWork {
+    summary: MigrationPlan,
+    files: Vec<FileWork>,
+}
+
+enum SnapshotClassification {
+    AlreadySecure,
+    NeedsMigration {
+        kind: SourceKind,
+        plaintext: Vec<u8>,
+    },
+    Blocked(String),
+}
+
+/// 使用当前配置解析目标 provider 和可选的旧 `AGS_KEY` 环境 provider，
+/// 然后执行只读预览或显式迁移。
+pub fn run_migration(base_dir: &Path, mode: MigrationMode) -> Result<MigrationReport> {
+    let global_config = load_global_config(base_dir)?;
+    let target = CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
+    let legacy_env = EnvCryptoProvider::new();
+    let legacy = if legacy_env.has_key() {
+        Some(&legacy_env as &dyn CryptoProvider)
+    } else {
+        None
+    };
+
+    match mode {
+        MigrationMode::Preview => {
+            let plan = preview_migration_with_providers(base_dir, &*target, legacy)?;
+            Ok(MigrationReport {
+                plan,
+                applied: false,
+                migrated_accounts: 0,
+                migrated_orphans: 0,
+                migrated_backups: 0,
+            })
+        }
+        MigrationMode::Apply => apply_migration_with_providers(base_dir, &*target, legacy),
+    }
+}
+
+/// 只读迁移预览。不会调用系统凭据库的写入路径，也不会创建主密钥。
+pub fn preview_migration_with_providers(
+    base_dir: &Path,
+    target: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+) -> Result<MigrationPlan> {
+    let work = scan_migration(base_dir, legacy_env, target, false)?;
+    Ok(work.summary)
+}
+
+/// 显式执行迁移。失败时回滚已经替换的本地快照。
+pub fn apply_migration_with_providers(
+    base_dir: &Path,
+    target: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+) -> Result<MigrationReport> {
+    // 先做不触达系统钥匙串的确定性预检；若缺旧密钥、快照或目标不安全，
+    // 必须在初始化系统主密钥之前中止。
+    let work = scan_migration(base_dir, legacy_env, target, true)?;
+    if !work.summary.target_secure {
+        bail!(
+            "目标存储引擎未启用 AES-256-GCM，拒绝迁移到明文存储；请配置系统凭据库，或显式设置 AGS_CRYPTO_PROVIDER=env 并提供 AGS_KEY"
+        );
+    }
+    if work.summary.has_issues() {
+        bail!(
+            "迁移前校验失败，未写入任何数据：{}。请运行 `ags crypto migrate --preview` 查看问题。",
+            summarize_issues(&work.summary)
+        );
+    }
+
+    ensure_target_secure(target)?;
+
+    // 已迁移快照也必须能在当前目标密钥下解密；否则可能来自另一台机器或损坏。
+    for file in work
+        .files
+        .iter()
+        .filter(|file| file.kind == SourceKind::AlreadySecure)
+    {
+        target.decrypt(&file.original).with_context(|| {
+            format!(
+                "无法验证已存在的 {} 安全快照（可能密钥不匹配或数据损坏）",
+                file.agent
+            )
+        })?;
+    }
+
+    let mut changed: Vec<usize> = Vec::new();
+    let mut migrated_accounts = 0;
+    let mut migrated_orphans = 0;
+    let mut migrated_backups = 0;
+
+    for (idx, file) in work.files.iter().enumerate() {
+        if file.kind == SourceKind::AlreadySecure {
+            continue;
+        }
+
+        let plaintext = match file.plaintext.as_ref() {
+            Some(value) => value,
+            None => bail!("内部错误：待迁移快照缺少已校验的明文内容"),
+        };
+
+        let encrypted = match target.encrypt(plaintext) {
+            Ok(value) => value,
+            Err(error) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    error.context(format!("加密账号失败（{}）", file.agent)),
+                );
+            }
+        };
+
+        if let Err(error) = verify_secure_frame(&encrypted) {
+            return fail_with_rollback(&work.files, &changed, error);
+        }
+        match target.decrypt(&encrypted) {
+            Ok(roundtrip) if roundtrip == *plaintext => {}
+            Ok(_) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    anyhow::anyhow!("目标引擎加密自检失败：解密结果与原始数据不一致"),
+                );
+            }
+            Err(error) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    error.context("目标引擎加密自检失败"),
+                );
+            }
+        }
+
+        if let Err(error) = atomic_write(&file.path, &encrypted) {
+            return fail_with_rollback(
+                &work.files,
+                &changed,
+                error.context(format!("写入迁移后的快照失败（{}）", file.agent)),
+            );
+        }
+        changed.push(idx);
+        if file.is_backup {
+            migrated_backups += 1;
+        } else if file.is_orphan {
+            migrated_orphans += 1;
+        } else {
+            migrated_accounts += 1;
+        }
+    }
+
+    // 从磁盘重新读取并校验，确保落盘内容不是仅存在于内存中的正确结果。
+    for idx in &changed {
+        let file = &work.files[*idx];
+        let expected = match file.plaintext.as_ref() {
+            Some(value) => value,
+            None => bail!("内部错误：迁移结果缺少校验基准"),
+        };
+        let on_disk = match fs::read(&file.path) {
+            Ok(value) => value,
+            Err(error) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    anyhow::Error::new(error)
+                        .context(format!("重新读取迁移后的快照失败（{}）", file.agent)),
+                );
+            }
+        };
+        if let Err(error) = verify_secure_frame(&on_disk) {
+            return fail_with_rollback(&work.files, &changed, error);
+        }
+        match target.decrypt(&on_disk) {
+            Ok(actual) if actual == *expected => {}
+            Ok(_) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    anyhow::anyhow!("迁移后校验失败：磁盘内容与原始数据不一致"),
+                );
+            }
+            Err(error) => {
+                return fail_with_rollback(
+                    &work.files,
+                    &changed,
+                    error.context("迁移后无法使用目标引擎解密"),
+                );
+            }
+        }
+    }
+
+    Ok(MigrationReport {
+        plan: work.summary,
+        applied: true,
+        migrated_accounts,
+        migrated_orphans,
+        migrated_backups,
+    })
+}
+
+fn ensure_target_secure(target: &dyn CryptoProvider) -> Result<()> {
+    let probe = b"agent-switch migration probe";
+    let encrypted = target
+        .encrypt(probe)
+        .context("无法使用目标存储引擎加密：请检查系统凭据库是否可用，或显式设置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY")?;
+    verify_secure_frame(&encrypted)?;
+    let decrypted = target
+        .decrypt(&encrypted)
+        .context("无法验证目标存储引擎的加密结果")?;
+    if decrypted != probe {
+        bail!("目标存储引擎加密自检失败：解密结果不一致");
+    }
+    Ok(())
+}
+
+fn verify_secure_frame(bytes: &[u8]) -> Result<()> {
+    if classify_snapshot(bytes) != SnapshotFrame::AesV1 {
+        bail!("目标存储引擎未使用 AES-256-GCM 加密（拒绝明文回退）");
+    }
+    if !matches!(snapshot_aes_scheme(bytes), Some(1) | Some(2)) {
+        bail!("目标存储引擎返回了不支持的 AGSV1 加密方案");
+    }
+    Ok(())
+}
+
+fn target_provider_looks_secure(target: &dyn CryptoProvider) -> bool {
+    target.is_encrypted_configured() && target.name() != "plain"
+}
+
+fn scan_migration(
+    base_dir: &Path,
+    legacy_env: Option<&dyn CryptoProvider>,
+    target: &dyn CryptoProvider,
+    for_apply: bool,
+) -> Result<MigrationWork> {
+    let target_secure = target_provider_looks_secure(target);
+    let mut summary = MigrationPlan {
+        target_provider: target.name().to_string(),
+        target_description: target.description(),
+        target_secure,
+        agents: Vec::new(),
+        total_accounts: 0,
+        total_already_secure: 0,
+        total_needs_migration: 0,
+        total_blocked: 0,
+        total_orphan_snapshots: 0,
+        total_missing_snapshots: 0,
+        total_plaintext_backups: 0,
+        total_legacy_encrypted_backups: 0,
+        issues: Vec::new(),
+    };
+    if !target_secure {
+        summary.issues.push(
+            "目标存储引擎未启用 AES-256-GCM；请先配置系统凭据库，或显式设置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY"
+                .to_string(),
+        );
+    }
+
+    let mut files = Vec::new();
+
+    for agent_id in SUPPORTED_AGENT_IDS {
+        let store = Store::new(base_dir.join(agent_id));
+        if !store.dir().exists() {
+            continue;
+        }
+
+        let mut agent_plan = AgentMigrationPlan::new(*agent_id);
+        let mut issues = BTreeSet::new();
+
+        let registry = match store.load_registry() {
+            Ok(registry) => registry,
+            Err(_) => {
+                issues.insert("registry.json 损坏或无法解析".to_string());
+                crate::vault::Registry::default()
+            }
+        };
+        agent_plan.accounts = registry.accounts.len();
+
+        let mut expected_paths = BTreeSet::new();
+        let mut account_entries: Vec<(Option<String>, PathBuf, bool)> = Vec::new();
+        for account in &registry.accounts {
+            let path = store.snapshot_path(&account.key);
+            expected_paths.insert(path.clone());
+            account_entries.push((Some(account.key.clone()), path.clone(), true));
+            if !path.exists() {
+                agent_plan.missing_snapshots += 1;
+                issues.insert("注册表登记的账号缺少快照文件".to_string());
+            }
+        }
+
+        let accounts_dir = store.accounts_dir();
+        if accounts_dir.exists() {
+            let mut entries = fs::read_dir(&accounts_dir)
+                .with_context(|| format!("无法读取凭据目录: {}", accounts_dir.display()))?
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_by_key(|entry| entry.path());
+
+            for entry in entries {
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                if expected_paths.contains(&path) {
+                    continue;
+                }
+                agent_plan.orphan_snapshots += 1;
+                account_entries.push((None, path, false));
+            }
+        }
+
+        for (key, path, is_registry_account) in account_entries {
+            if !path.exists() {
+                continue;
+            }
+            let original = match fs::read(&path) {
+                Ok(value) => value,
+                Err(_) => {
+                    agent_plan.blocked += 1;
+                    issues.insert("凭据快照无法读取".to_string());
+                    continue;
+                }
+            };
+
+            match classify_snapshot_for_migration(&original, legacy_env, target, target_secure) {
+                SnapshotClassification::AlreadySecure => {
+                    if is_registry_account {
+                        agent_plan.already_secure += 1;
+                    }
+                    if for_apply {
+                        files.push(FileWork {
+                            agent: agent_id.to_string(),
+                            path,
+                            original,
+                            kind: SourceKind::AlreadySecure,
+                            plaintext: None,
+                            is_backup: false,
+                            is_orphan: key.is_none(),
+                        });
+                    }
+                }
+                SnapshotClassification::NeedsMigration { kind, plaintext } => {
+                    if is_registry_account {
+                        agent_plan.needs_migration += 1;
+                        match kind {
+                            SourceKind::Plaintext => agent_plan.plaintext += 1,
+                            SourceKind::Unframed => agent_plan.unframed += 1,
+                            SourceKind::LegacyEncrypted => agent_plan.legacy_encrypted += 1,
+                            SourceKind::AlreadySecure => {}
+                        }
+                    }
+                    if for_apply {
+                        files.push(FileWork {
+                            agent: agent_id.to_string(),
+                            path,
+                            original,
+                            kind,
+                            plaintext: Some(plaintext),
+                            is_backup: false,
+                            is_orphan: key.is_none(),
+                        });
+                    }
+                }
+                SnapshotClassification::Blocked(reason) => {
+                    agent_plan.blocked += 1;
+                    issues.insert(reason);
+                }
+            }
+        }
+
+        let mut backup_files = Vec::new();
+        collect_files_recursive(&store.backups_dir(), &mut backup_files)?;
+        backup_files.sort();
+        for path in backup_files {
+            let original = match fs::read(&path) {
+                Ok(value) => value,
+                Err(_) => {
+                    agent_plan.blocked += 1;
+                    issues.insert("备份文件无法读取".to_string());
+                    continue;
+                }
+            };
+            if original.starts_with(ARCHIVE_MAGIC) || original.starts_with(RECOVERY_MAGIC) {
+                // 独立口令加密的便携归档/恢复包不依赖本机主密钥。
+                continue;
+            }
+            match classify_snapshot_for_migration(&original, legacy_env, target, target_secure) {
+                SnapshotClassification::AlreadySecure => {
+                    if for_apply {
+                        files.push(FileWork {
+                            agent: agent_id.to_string(),
+                            path,
+                            original,
+                            kind: SourceKind::AlreadySecure,
+                            plaintext: None,
+                            is_backup: true,
+                            is_orphan: false,
+                        });
+                    }
+                }
+                SnapshotClassification::NeedsMigration { kind, plaintext } => {
+                    match kind {
+                        SourceKind::LegacyEncrypted => {
+                            agent_plan.legacy_encrypted_backups += 1;
+                        }
+                        SourceKind::Plaintext | SourceKind::Unframed => {
+                            agent_plan.plaintext_backups += 1;
+                        }
+                        SourceKind::AlreadySecure => {}
+                    }
+                    if for_apply {
+                        files.push(FileWork {
+                            agent: agent_id.to_string(),
+                            path,
+                            original,
+                            kind,
+                            plaintext: Some(plaintext),
+                            is_backup: true,
+                            is_orphan: false,
+                        });
+                    }
+                }
+                SnapshotClassification::Blocked(reason) => {
+                    agent_plan.blocked += 1;
+                    issues.insert(format!("备份文件无法迁移（{}）", reason));
+                }
+            }
+        }
+
+        agent_plan.issues = issues.into_iter().collect();
+        summary.total_accounts += agent_plan.accounts;
+        summary.total_already_secure += agent_plan.already_secure;
+        summary.total_needs_migration += agent_plan.needs_migration;
+        summary.total_blocked += agent_plan.blocked;
+        summary.total_orphan_snapshots += agent_plan.orphan_snapshots;
+        summary.total_missing_snapshots += agent_plan.missing_snapshots;
+        summary.total_plaintext_backups += agent_plan.plaintext_backups;
+        summary.total_legacy_encrypted_backups += agent_plan.legacy_encrypted_backups;
+        summary.agents.push(agent_plan);
+    }
+
+    Ok(MigrationWork { summary, files })
+}
+
+fn classify_snapshot_for_migration(
+    ciphertext: &[u8],
+    legacy_env: Option<&dyn CryptoProvider>,
+    target: &dyn CryptoProvider,
+    target_secure: bool,
+) -> SnapshotClassification {
+    match classify_snapshot(ciphertext) {
+        SnapshotFrame::Plaintext => SnapshotClassification::NeedsMigration {
+            kind: SourceKind::Plaintext,
+            plaintext: ciphertext[MAGIC_PLAIN.len()..].to_vec(),
+        },
+        SnapshotFrame::Unframed => SnapshotClassification::NeedsMigration {
+            kind: SourceKind::Unframed,
+            plaintext: ciphertext.to_vec(),
+        },
+        SnapshotFrame::AesV1 => {
+            let scheme = snapshot_aes_scheme(ciphertext);
+            // system 只生成 scheme=1，且其 decrypt/encrypt 都会访问钥匙串；
+            // preview 与 apply 的预检阶段都不得为了判断旧数据而初始化它。
+            // scheme=1 的实际解密延后到确定性预检通过后的 apply 校验。
+            let defer_system_key_access =
+                target.name() == "system" && matches!(scheme, Some(1) | Some(2));
+
+            if !defer_system_key_access {
+                if target.decrypt(ciphertext).is_ok() {
+                    return SnapshotClassification::AlreadySecure;
+                }
+                if !target_secure {
+                    return SnapshotClassification::Blocked(
+                        "目标存储引擎不可用或不安全，无法验证 AGSV1 快照".to_string(),
+                    );
+                }
+            } else if !target_secure {
+                return SnapshotClassification::Blocked("系统凭据库在当前平台不可用".to_string());
+            }
+
+            if scheme == Some(2) {
+                return match legacy_env {
+                    Some(legacy) => match legacy.decrypt(ciphertext) {
+                        Ok(plaintext) => SnapshotClassification::NeedsMigration {
+                            kind: SourceKind::LegacyEncrypted,
+                            plaintext,
+                        },
+                        Err(_) => SnapshotClassification::Blocked(
+                            "旧 env 加密快照无法解密（AGS_KEY 不匹配或密文损坏）".to_string(),
+                        ),
+                    },
+                    None => SnapshotClassification::Blocked(
+                        "旧 env 加密快照需要原始 AGS_KEY（请通过环境变量提供）".to_string(),
+                    ),
+                };
+            }
+
+            if scheme == Some(1) {
+                if defer_system_key_access {
+                    SnapshotClassification::AlreadySecure
+                } else {
+                    SnapshotClassification::Blocked(
+                        "system 加密快照无法使用当前系统主密钥解密".to_string(),
+                    )
+                }
+            } else {
+                SnapshotClassification::Blocked("不支持的 AGSV1 加密方案或已损坏的帧".to_string())
+            }
+        }
+    }
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("无法读取备份目录: {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn fail_with_rollback(
+    files: &[FileWork],
+    changed: &[usize],
+    error: anyhow::Error,
+) -> Result<MigrationReport> {
+    let mut rollback_errors = Vec::new();
+    for idx in changed.iter().rev() {
+        let file = &files[*idx];
+        if let Err(rollback_error) = atomic_write(&file.path, &file.original) {
+            rollback_errors.push(format!("{}: {}", file.agent, rollback_error));
+        }
+    }
+
+    if rollback_errors.is_empty() {
+        Err(error.context("迁移失败，已回滚已写入的快照"))
+    } else {
+        Err(error.context(format!(
+            "迁移失败，且回滚未完全成功（{}）；请立即使用 `ags export` 或备份恢复",
+            rollback_errors.join("; ")
+        )))
+    }
+}
+
+fn summarize_issues(plan: &MigrationPlan) -> String {
+    let mut parts = plan.issues.clone();
+    for agent in &plan.agents {
+        for issue in &agent.issues {
+            parts.push(format!("{}: {}", agent.agent, issue));
+        }
+    }
+    parts.sort();
+    parts.dedup();
+    if parts.is_empty() {
+        "存在未解决的迁移问题".to_string()
+    } else {
+        parts.join("；")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::env::EnvCryptoProvider;
+    use crate::crypto::plain::PlaintextCryptoProvider;
+    use crate::crypto::system::{KeyStore, MemoryKeyStore, SystemCryptoProvider};
+    use crate::vault::Account;
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    fn env(key: Option<&str>) -> EnvCryptoProvider {
+        EnvCryptoProvider::with_explicit_key(key)
+    }
+
+    fn add_registry_account(store: &Store, key: &str, email: &str) {
+        let mut registry = store.load_registry().unwrap_or_default();
+        registry.upsert(Account {
+            key: key.to_string(),
+            alias: Some("synthetic".to_string()),
+            email: email.to_string(),
+            plan: None,
+            mode: None,
+            added_at: Utc::now(),
+            updated_at: None,
+        });
+        store.save_registry(&registry).unwrap();
+    }
+
+    fn read_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn visit(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            if !dir.exists() {
+                return;
+            }
+            let mut entries = fs::read_dir(dir)
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(&path, out);
+                } else if entry.file_type().unwrap().is_file() {
+                    out.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        visit(root, &mut out);
+        out
+    }
+
+    fn tree_contains(root: &Path, needle: &[u8]) -> bool {
+        read_tree(root)
+            .values()
+            .any(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+    }
+
+    fn write_plain_account(store: &Store, key: &str, secret: &[u8], framed: bool) {
+        if framed {
+            let mut bytes = MAGIC_PLAIN.to_vec();
+            bytes.extend_from_slice(secret);
+            atomic_write(&store.snapshot_path(key), &bytes).unwrap();
+        } else {
+            atomic_write(&store.snapshot_path(key), secret).unwrap();
+        }
+    }
+
+    struct FailingProvider;
+
+    impl CryptoProvider for FailingProvider {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+
+        fn description(&self) -> String {
+            "system [AES-256-GCM: synthetic key configured]".to_string()
+        }
+
+        fn is_encrypted_configured(&self) -> bool {
+            true
+        }
+
+        fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
+            bail!("synthetic OS 凭据库不可用")
+        }
+
+        fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>> {
+            bail!("synthetic OS 凭据库不可用")
+        }
+    }
+
+    struct FailOnNthEncryptProvider {
+        inner: EnvCryptoProvider,
+        calls: AtomicUsize,
+        fail_at: usize,
+    }
+
+    impl FailOnNthEncryptProvider {
+        fn new(fail_at: usize) -> Self {
+            Self {
+                inner: env(Some("synthetic-rollback-target-key")),
+                calls: AtomicUsize::new(0),
+                fail_at,
+            }
+        }
+    }
+
+    impl CryptoProvider for FailOnNthEncryptProvider {
+        fn name(&self) -> &'static str {
+            "env"
+        }
+
+        fn description(&self) -> String {
+            self.inner.description()
+        }
+
+        fn is_encrypted_configured(&self) -> bool {
+            self.inner.is_encrypted_configured()
+        }
+
+        fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_at {
+                bail!("synthetic encryption failure");
+            }
+            self.inner.encrypt(plaintext)
+        }
+
+        fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+            self.inner.decrypt(ciphertext)
+        }
+    }
+
+    struct CountingKeyStore {
+        inner: MemoryKeyStore,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl KeyStore for CountingKeyStore {
+        fn load_or_create_key(&self) -> Result<[u8; 32]> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.load_or_create_key()
+        }
+    }
+
+    #[test]
+    fn preview_is_read_only_and_apply_migrates_legacy_frames_and_backups() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let old = env(Some("synthetic-old-env-key"));
+        let target = env(Some("synthetic-new-env-key"));
+
+        let plain_secret = b"{\"token\":\"synthetic-plain-secret\"}";
+        let unframed_secret = b"{\"token\":\"synthetic-unframed-secret\"}";
+        let encrypted_secret = b"{\"token\":\"synthetic-legacy-env-secret\"}";
+
+        write_plain_account(&store, "codex:plain", plain_secret, true);
+        add_registry_account(&store, "codex:plain", "synthetic-plain@example.com");
+        write_plain_account(&store, "codex:unframed", unframed_secret, false);
+        add_registry_account(&store, "codex:unframed", "synthetic-unframed@example.com");
+        store
+            .write_account("codex:legacy-env", encrypted_secret, &old)
+            .unwrap();
+        add_registry_account(&store, "codex:legacy-env", "synthetic-env@example.com");
+
+        let backup_secret = b"{\"token\":\"synthetic-backup-secret\"}";
+        let mut framed_backup = MAGIC_PLAIN.to_vec();
+        framed_backup.extend_from_slice(backup_secret);
+        atomic_write(
+            &store.backups_dir().join("legacy_plain.json"),
+            &framed_backup,
+        )
+        .unwrap();
+        let raw_backup = b"{\"token\":\"synthetic-raw-backup-secret\"}";
+        atomic_write(&store.backups_dir().join("legacy_raw.json"), raw_backup).unwrap();
+
+        let before = read_tree(base_dir);
+        let plan = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
+        assert_eq!(read_tree(base_dir), before, "预览不得写入任何文件");
+        assert!(plan.target_secure);
+        assert!(!plan.has_issues(), "issues: {:?}", plan.issues);
+        assert_eq!(plan.total_accounts, 3);
+        assert_eq!(plan.total_needs_migration, 3);
+        assert_eq!(plan.total_already_secure, 0);
+        assert_eq!(plan.total_plaintext_backups, 2);
+        let agent = &plan.agents[0];
+        assert_eq!(agent.plaintext, 1);
+        assert_eq!(agent.unframed, 1);
+        assert_eq!(agent.legacy_encrypted, 1);
+
+        let report = apply_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
+        assert!(report.applied);
+        assert_eq!(report.migrated_accounts, 3);
+        assert_eq!(report.migrated_backups, 2);
+        assert_eq!(report.migrated_orphans, 0);
+
+        for (key, expected) in [
+            ("codex:plain", plain_secret.as_slice()),
+            ("codex:unframed", unframed_secret.as_slice()),
+            ("codex:legacy-env", encrypted_secret.as_slice()),
+        ] {
+            let ciphertext = store.read_account_ciphertext(key).unwrap();
+            assert_eq!(classify_snapshot(&ciphertext), SnapshotFrame::AesV1);
+            assert_eq!(snapshot_aes_scheme(&ciphertext), Some(2));
+            assert_eq!(store.read_account(key, &target).unwrap(), expected);
+        }
+
+        let framed_after = fs::read(store.backups_dir().join("legacy_plain.json")).unwrap();
+        assert_eq!(classify_snapshot(&framed_after), SnapshotFrame::AesV1);
+        assert_eq!(target.decrypt(&framed_after).unwrap(), backup_secret);
+        let raw_after = fs::read(store.backups_dir().join("legacy_raw.json")).unwrap();
+        assert_eq!(classify_snapshot(&raw_after), SnapshotFrame::AesV1);
+        assert_eq!(target.decrypt(&raw_after).unwrap(), raw_backup);
+
+        assert!(!tree_contains(base_dir, b"synthetic-plain-secret"));
+        assert!(!tree_contains(base_dir, b"synthetic-unframed-secret"));
+        assert!(!tree_contains(base_dir, b"synthetic-legacy-env-secret"));
+        assert!(!tree_contains(base_dir, b"synthetic-backup-secret"));
+        assert!(!tree_contains(base_dir, b"synthetic-raw-backup-secret"));
+
+        let after = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
+        assert_eq!(after.total_accounts, 3);
+        assert_eq!(after.total_already_secure, 3);
+        assert_eq!(after.total_needs_migration, 0);
+        assert_eq!(after.total_plaintext_backups, 0);
+        assert!(!after.has_issues());
+    }
+
+    #[test]
+    fn preview_system_target_does_not_touch_keychain_and_apply_validates() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let fixed_key = [9u8; 32];
+        let writer =
+            SystemCryptoProvider::with_store(Arc::new(MemoryKeyStore::with_key(fixed_key)));
+        let secret = b"{\"token\":\"synthetic-system-secret\"}";
+        let encrypted = writer.encrypt(secret).unwrap();
+        store
+            .write_account_ciphertext("codex:system", &encrypted)
+            .unwrap();
+        add_registry_account(&store, "codex:system", "synthetic-system@example.com");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let target = SystemCryptoProvider::with_store(Arc::new(CountingKeyStore {
+            inner: MemoryKeyStore::with_key(fixed_key),
+            calls: calls.clone(),
+        }));
+
+        let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "预览不得访问系统凭据库");
+        assert_eq!(plan.total_already_secure, 1);
+        assert!(!plan.has_issues());
+
+        let report = apply_migration_with_providers(base_dir, &target, None).unwrap();
+        assert!(report.applied);
+        assert_eq!(report.migrated_accounts, 0);
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        let on_disk = store.read_account_ciphertext("codex:system").unwrap();
+        assert_eq!(snapshot_aes_scheme(&on_disk), Some(1));
+        assert_eq!(store.read_account("codex:system", &target).unwrap(), secret);
+    }
+
+    #[test]
+    fn preview_system_target_keeps_legacy_env_read_only_without_keychain_access() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let old = env(Some("synthetic-old-env-key"));
+        let secret = b"{\"token\":\"synthetic-legacy-preview-secret\"}";
+        store.write_account("codex:legacy", secret, &old).unwrap();
+        add_registry_account(&store, "codex:legacy", "synthetic-legacy@example.com");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let target = SystemCryptoProvider::with_store(Arc::new(CountingKeyStore {
+            inner: MemoryKeyStore::with_key([11u8; 32]),
+            calls: calls.clone(),
+        }));
+        let before = read_tree(base_dir);
+        let plan = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "预览不得访问系统凭据库");
+        assert_eq!(plan.total_needs_migration, 1);
+        assert_eq!(plan.agents[0].legacy_encrypted, 1);
+        assert!(!plan.has_issues());
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn missing_legacy_key_blocks_before_system_key_initialization() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let old = env(Some("synthetic-missing-old-key"));
+        let secret = b"{\"token\":\"synthetic-blocked-env-secret\"}";
+        store.write_account("codex:legacy", secret, &old).unwrap();
+        add_registry_account(&store, "codex:legacy", "synthetic-blocked@example.com");
+        let before = read_tree(base_dir);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let target = SystemCryptoProvider::with_store(Arc::new(CountingKeyStore {
+            inner: MemoryKeyStore::new(),
+            calls: calls.clone(),
+        }));
+        let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
+
+        assert!(error.to_string().contains("迁移前校验失败"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "阻断必须在系统密钥初始化前返回"
+        );
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn legacy_env_without_key_blocks_without_writing() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let old = env(Some("synthetic-missing-old-key"));
+        let target = env(Some("synthetic-target-key"));
+        let secret = b"{\"token\":\"synthetic-no-legacy-key-secret\"}";
+        store.write_account("codex:env", secret, &old).unwrap();
+        add_registry_account(&store, "codex:env", "synthetic-env@example.com");
+        let before = read_tree(base_dir);
+
+        let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(plan.total_blocked, 1);
+        assert!(plan.has_issues());
+        assert!(plan
+            .agents
+            .iter()
+            .flat_map(|agent| agent.issues.iter())
+            .any(|issue| issue.contains("AGS_KEY")));
+
+        let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
+        assert!(error.to_string().contains("迁移前校验失败"));
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn insecure_target_is_refused_before_any_write() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let secret = b"{\"token\":\"synthetic-insecure-target-secret\"}";
+        write_plain_account(&store, "codex:plain", secret, true);
+        add_registry_account(&store, "codex:plain", "synthetic-plain@example.com");
+        let before = read_tree(base_dir);
+
+        let plain = PlaintextCryptoProvider;
+        let plan = preview_migration_with_providers(base_dir, &plain, None).unwrap();
+        assert!(!plan.target_secure);
+        assert!(plan.has_issues());
+
+        let error = apply_migration_with_providers(base_dir, &plain, None).unwrap_err();
+        assert!(error.to_string().contains("AES-256-GCM"));
+        assert_eq!(read_tree(base_dir), before);
+
+        let env_without_key = env(None);
+        let error = apply_migration_with_providers(base_dir, &env_without_key, None).unwrap_err();
+        let message = format!("{:#}", error);
+        assert!(message.contains("AES-256-GCM") || message.contains("明文"));
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn unavailable_target_fails_before_reading_or_writing_vault() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let secret = b"{\"token\":\"synthetic-unavailable-target-secret\"}";
+        write_plain_account(&store, "codex:plain", secret, true);
+        add_registry_account(&store, "codex:plain", "synthetic-plain@example.com");
+        let before = read_tree(base_dir);
+
+        let error = apply_migration_with_providers(base_dir, &FailingProvider, None).unwrap_err();
+        assert!(error.to_string().contains("无法使用目标存储引擎加密"));
+        assert!(!error
+            .to_string()
+            .contains("synthetic-unavailable-target-secret"));
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn existing_secure_backup_is_decrypted_after_apply_preflight() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let target =
+            SystemCryptoProvider::with_store(Arc::new(MemoryKeyStore::with_key([21u8; 32])));
+        let wrong =
+            SystemCryptoProvider::with_store(Arc::new(MemoryKeyStore::with_key([22u8; 32])));
+        let secret = b"{\"token\":\"synthetic-secure-backup\"}";
+
+        store.write_account("codex:ok", secret, &target).unwrap();
+        add_registry_account(&store, "codex:ok", "synthetic-ok@example.com");
+        let secure_backup = wrong.encrypt(secret).unwrap();
+        atomic_write(&store.backups_dir().join("existing.agsc"), &secure_backup).unwrap();
+        let before = read_tree(base_dir);
+
+        let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("无法验证已存在的 codex 安全快照"));
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn midway_encryption_failure_rolls_back_changed_snapshots() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let first = b"{\"token\":\"synthetic-rollback-first\"}";
+        let second = b"{\"token\":\"synthetic-rollback-second\"}";
+        write_plain_account(&store, "codex:first", first, true);
+        write_plain_account(&store, "codex:second", second, true);
+        add_registry_account(&store, "codex:first", "synthetic-first@example.com");
+        add_registry_account(&store, "codex:second", "synthetic-second@example.com");
+        let before = read_tree(base_dir);
+
+        // 第 1 次加密用于目标引擎自检，第 2 次写入第一个账号，第 3 次失败并触发回滚。
+        let target = FailOnNthEncryptProvider::new(3);
+        let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
+        assert!(error.to_string().contains("已回滚"));
+        assert_eq!(read_tree(base_dir), before, "失败后应恢复全部原始快照");
+        assert!(!fs::read_dir(store.dir())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp.")));
+    }
+
+    #[test]
+    fn missing_snapshot_blocks_all_writes() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let target = env(Some("synthetic-missing-target-key"));
+        let secret = b"{\"token\":\"synthetic-missing-plain\"}";
+        write_plain_account(&store, "codex:present", secret, true);
+        add_registry_account(&store, "codex:present", "synthetic-present@example.com");
+        add_registry_account(&store, "codex:missing", "synthetic-missing@example.com");
+        let before = read_tree(base_dir);
+
+        let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(plan.total_missing_snapshots, 1);
+        assert!(plan.has_issues());
+        let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
+        assert!(error.to_string().contains("迁移前校验失败"));
+        assert_eq!(read_tree(base_dir), before);
+    }
+
+    #[test]
+    fn interrupted_mixed_vault_can_resume_to_completion() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let target = env(Some("synthetic-resume-target-key"));
+        let first = b"{\"token\":\"synthetic-resume-first\"}";
+        let second = b"{\"token\":\"synthetic-resume-second\"}";
+
+        // 模拟上一次迁移在写入第一个账号后中断：一个已是目标帧，另一个仍是旧明文。
+        store.write_account("codex:first", first, &target).unwrap();
+        add_registry_account(&store, "codex:first", "synthetic-first@example.com");
+        write_plain_account(&store, "codex:second", second, true);
+        add_registry_account(&store, "codex:second", "synthetic-second@example.com");
+
+        let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(plan.total_already_secure, 1);
+        assert_eq!(plan.total_needs_migration, 1);
+        assert!(!plan.has_issues());
+
+        let report = apply_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(report.migrated_accounts, 1);
+        assert_eq!(store.read_account("codex:first", &target).unwrap(), first);
+        assert_eq!(store.read_account("codex:second", &target).unwrap(), second);
+        assert!(!tree_contains(base_dir, b"synthetic-resume-second"));
+    }
+
+    #[test]
+    fn orphan_plaintext_snapshot_is_migrated() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+        let store = Store::new(base_dir.join("codex"));
+        let target = env(Some("synthetic-orphan-target-key"));
+        let secret = b"{\"token\":\"synthetic-orphan-secret\"}";
+        let orphan_path = store
+            .accounts_dir()
+            .join("orphan_without_registry_entry.json");
+        atomic_write(&orphan_path, secret).unwrap();
+
+        let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(plan.total_orphan_snapshots, 1);
+        assert!(!plan.has_issues());
+
+        let report = apply_migration_with_providers(base_dir, &target, None).unwrap();
+        assert_eq!(report.migrated_orphans, 1);
+        let encrypted = fs::read(&orphan_path).unwrap();
+        assert_eq!(classify_snapshot(&encrypted), SnapshotFrame::AesV1);
+        assert_eq!(target.decrypt(&encrypted).unwrap(), secret);
+        assert!(!tree_contains(base_dir, b"synthetic-orphan-secret"));
+    }
+}

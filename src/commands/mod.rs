@@ -1,68 +1,146 @@
 pub mod agy;
 pub mod codex;
 pub mod common;
+pub mod crypto;
 pub mod export;
 pub mod import;
 pub mod info;
 pub mod list;
+pub mod run;
 pub mod update;
 pub mod usage;
 
 pub use agy::handle_agy;
 pub use codex::handle_codex;
+pub use crypto::handle_crypto;
 pub use export::{handle_export, ExportArgs};
 pub use import::{handle_import, ImportArgs};
 pub use info::handle_info;
 pub use list::handle_list;
+pub use run::handle_codex_run;
 pub use update::{detect_install_source, handle_update, InstallSource, UpdateArgs};
 pub use usage::handle_usage;
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 
-pub fn prompt_password(cli_password: Option<&str>, is_export: bool) -> Result<String> {
-    if let Some(p) = cli_password {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-
+/// 从交互式终端读取口令，期间关闭回显；不接受命令行密钥参数。
+pub fn prompt_password(is_export: bool) -> Result<String> {
     if cfg!(test) || !io::stdin().is_terminal() {
-        bail!("No encryption/decryption key provided. Pass via -k/--key or enter interactively.");
+        bail!("归档口令必须从交互式终端输入；不支持通过命令行参数提供密钥。");
     }
 
-    let stdin = io::stdin();
     if is_export {
-        print!("Enter archive encryption key: ");
-        io::stdout().flush()?;
-        let mut pass1 = String::new();
-        stdin.read_line(&mut pass1)?;
-        let pass1 = pass1.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if pass1.is_empty() {
-            bail!("Encryption key cannot be empty");
-        }
-
-        print!("Confirm archive encryption key: ");
-        io::stdout().flush()?;
-        let mut pass2 = String::new();
-        stdin.read_line(&mut pass2)?;
-        let pass2 = pass2.trim_end_matches(&['\r', '\n'][..]).to_string();
+        let pass1 = read_password_no_echo("Enter archive encryption key: ")?;
+        let pass2 = read_password_no_echo("Confirm archive encryption key: ")?;
         if pass1 != pass2 {
             bail!("Keys do not match");
         }
         Ok(pass1)
     } else {
-        print!("Enter archive decryption key: ");
-        io::stdout().flush()?;
-        let mut pass = String::new();
-        stdin.read_line(&mut pass)?;
-        let pass = pass.trim_end_matches(&['\r', '\n'][..]).to_string();
-        if pass.is_empty() {
-            bail!("Decryption key cannot be empty");
+        read_password_no_echo("Enter archive decryption key: ")
+    }
+}
+
+fn read_password_no_echo(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    #[cfg(unix)]
+    let guard = termios::EchoGuard::disable()?;
+    #[cfg(windows)]
+    let guard = win_console::EchoGuard::disable()?;
+
+    let mut value = String::new();
+    let read = io::stdin().read_line(&mut value)?;
+    drop(guard);
+    println!();
+    if read == 0 {
+        bail!("无法从终端读取口令");
+    }
+    let value = value.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if value.is_empty() {
+        bail!("Archive encryption key cannot be empty");
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
+mod termios {
+    use anyhow::{bail, Result};
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    pub struct EchoGuard {
+        fd: i32,
+        original: libc::termios,
+    }
+
+    impl EchoGuard {
+        pub fn disable() -> Result<Self> {
+            let fd = io::stdin().as_raw_fd();
+            let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) } != 0 {
+                bail!("无法读取终端属性: {}", std::io::Error::last_os_error());
+            }
+            let original = unsafe { term.assume_init() };
+            let mut no_echo = original;
+            no_echo.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &no_echo) } != 0 {
+                bail!("无法关闭终端回显: {}", std::io::Error::last_os_error());
+            }
+            Ok(Self { fd, original })
         }
-        Ok(pass)
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original) };
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_console {
+    use anyhow::{bail, Result};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+
+    pub struct EchoGuard {
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        original: u32,
+    }
+
+    impl EchoGuard {
+        pub fn disable() -> Result<Self> {
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            let mut mode: u32 = 0;
+            if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+                bail!(
+                    "无法读取 Windows 控制台模式: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let no_echo = mode & !ENABLE_ECHO_INPUT;
+            if unsafe { SetConsoleMode(handle, no_echo) } == 0 {
+                bail!(
+                    "无法关闭 Windows 控制台回显: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(Self {
+                handle,
+                original: mode,
+            })
+        }
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { SetConsoleMode(self.handle, self.original) };
+        }
     }
 }
 
@@ -113,6 +191,12 @@ pub enum Commands {
     /// Import credentials from portable encrypted backup archive
     Import(ImportArgs),
 
+    /// Preview or migrate local credential storage
+    Crypto {
+        #[command(subcommand)]
+        subcommand: CryptoCommands,
+    },
+
     /// Check and self-update to latest release from GitHub Releases
     Update(UpdateArgs),
 }
@@ -129,11 +213,25 @@ pub enum CodexCommands {
     #[command(alias = "ls")]
     List,
 
-    /// Switch to a saved Codex account (supports alias, email, index, or '-' for previous)
+    /// Switch the active Codex account (updates CODEX_HOME/auth.json)
     #[command(alias = "sw")]
     Switch {
         /// Account alias, email, 1-based index, or '-'
         name: String,
+    },
+
+    /// Use a saved Codex account for an isolated session
+    ///
+    /// Starts a private app-server with in-memory credentials and attaches the
+    /// normal Codex TUI. This does not switch the desktop or global active account.
+    #[command(visible_alias = "use")]
+    Run {
+        /// Account alias, email, or 1-based index
+        name: String,
+
+        /// Codex arguments (use `--` to separate ags options); passed through unchanged
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        codex_args: Vec<OsString>,
     },
 
     /// Display details of current active Codex account
@@ -148,6 +246,25 @@ pub enum CodexCommands {
 
     /// Query quota and usage from ChatGPT backend
     Usage,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum CryptoCommands {
+    /// Preview or apply local credential storage migration
+    #[command(group(
+        ArgGroup::new("migration_mode")
+            .required(true)
+            .args(["preview", "yes"])
+    ))]
+    Migrate {
+        /// Show migration scope and risks without writing data
+        #[arg(long, conflicts_with = "yes")]
+        preview: bool,
+
+        /// Apply the migration and verify the result
+        #[arg(long, alias = "apply", conflicts_with = "preview")]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -188,15 +305,127 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_prompt_password_cli_priority() {
-        let res = prompt_password(Some("cli-password-123"), false).unwrap();
-        assert_eq!(res, "cli-password-123");
+    fn test_prompt_password_requires_interactive_terminal() {
+        let res = prompt_password(false);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("交互式终端"));
     }
 
     #[test]
-    fn test_prompt_password_missing_in_non_terminal_fails() {
-        // Missing CLI argument in non-TTY environment must return error
-        let res = prompt_password(None, false);
-        assert!(res.is_err());
+    fn test_archive_commands_reject_inline_secret_flags() {
+        for args in [
+            vec!["ags", "export", "-p", "synthetic-secret"],
+            vec!["ags", "export", "--password", "synthetic-secret"],
+            vec!["ags", "export", "--key", "synthetic-secret"],
+            vec!["ags", "import", "synthetic.agx", "-p", "synthetic-secret"],
+            vec![
+                "ags",
+                "import",
+                "synthetic.agx",
+                "--key",
+                "synthetic-secret",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "inline secret must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_run_parses_arguments_after_delimiter() {
+        let cli = Cli::try_parse_from([
+            "ags", "codex", "run", "work", "--", "-p", "team", "resume", "--last",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Codex {
+                subcommand: CodexCommands::Run { name, codex_args },
+            } => {
+                assert_eq!(name, "work");
+                assert_eq!(
+                    codex_args
+                        .iter()
+                        .map(|arg| arg.to_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["-p", "team", "resume", "--last"]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_codex_run_accepts_use_alias_and_passthrough_without_delimiter() {
+        let cli = Cli::try_parse_from([
+            "ags",
+            "codex",
+            "use",
+            "work",
+            "--profile",
+            "team",
+            "--model",
+            "gpt-test",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Codex {
+                subcommand: CodexCommands::Run { name, codex_args },
+            } => {
+                assert_eq!(name, "work");
+                assert_eq!(
+                    codex_args
+                        .iter()
+                        .map(|arg| arg.to_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["--profile", "team", "--model", "gpt-test"]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_codex_switch_keeps_existing_aliases_and_semantics() {
+        for command_name in ["switch", "sw"] {
+            let cli = Cli::try_parse_from(["ags", "codex", command_name, "work"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Codex {
+                    subcommand: CodexCommands::Switch { name }
+                } if name == "work"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_crypto_migrate_requires_preview_or_yes_modes() {
+        let preview = Cli::try_parse_from(["ags", "crypto", "migrate", "--preview"]).unwrap();
+        assert!(matches!(
+            preview.command,
+            Commands::Crypto {
+                subcommand: CryptoCommands::Migrate {
+                    preview: true,
+                    yes: false
+                }
+            }
+        ));
+
+        let apply = Cli::try_parse_from(["ags", "crypto", "migrate", "--yes"]).unwrap();
+        assert!(matches!(
+            apply.command,
+            Commands::Crypto {
+                subcommand: CryptoCommands::Migrate {
+                    preview: false,
+                    yes: true
+                }
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["ags", "crypto", "migrate", "--preview", "--yes"]).is_err());
+        assert!(Cli::try_parse_from(["ags", "crypto", "migrate"]).is_err());
     }
 }

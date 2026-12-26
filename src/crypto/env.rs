@@ -3,13 +3,14 @@ use super::CryptoProvider;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{bail, Result};
+use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::env;
 
 pub const MAGIC_V1: &[u8] = b"AGSV1";
 pub const ENV_VAR_NAME: &str = "AGS_KEY";
-const SCHEME_KEYRING: u8 = 2;
+const SCHEME_ENV: u8 = 2;
 
 pub struct EnvCryptoProvider {
     key: Option<[u8; 32]>,
@@ -75,8 +76,15 @@ impl CryptoProvider for EnvCryptoProvider {
         if self.key.is_some() {
             format!("env [AES-256-GCM: {} is set]", ENV_VAR_NAME)
         } else {
-            format!("env [Plaintext: {} not set]", ENV_VAR_NAME)
+            format!(
+                "env [Unavailable: {} not set; new writes refused]",
+                ENV_VAR_NAME
+            )
         }
+    }
+
+    fn is_encrypted_configured(&self) -> bool {
+        self.key.is_some()
     }
 
     fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -86,7 +94,9 @@ impl CryptoProvider for EnvCryptoProvider {
                     .map_err(|e| anyhow::anyhow!("Failed to initialize cipher: {}", e))?;
 
                 let mut nonce_bytes = [0u8; 12];
-                rand::thread_rng().fill_bytes(&mut nonce_bytes);
+                OsRng
+                    .try_fill_bytes(&mut nonce_bytes)
+                    .map_err(|e| anyhow::anyhow!("OS secure random source unavailable: {}", e))?;
                 let nonce = Nonce::from_slice(&nonce_bytes);
 
                 let ciphertext = cipher
@@ -101,28 +111,40 @@ impl CryptoProvider for EnvCryptoProvider {
 
                 let mut framed = Vec::with_capacity(MAGIC_V1.len() + 1 + 12 + ciphertext.len());
                 framed.extend_from_slice(MAGIC_V1);
-                framed.push(SCHEME_KEYRING);
+                framed.push(SCHEME_ENV);
                 framed.extend_from_slice(&nonce_bytes);
                 framed.extend_from_slice(&ciphertext);
 
                 Ok(framed)
             }
             None => {
-                // When AGS_KEY is empty / not set, store as plaintext with AGSPLAIN framing
-                let mut out = Vec::with_capacity(MAGIC_PLAIN.len() + plaintext.len());
-                out.extend_from_slice(MAGIC_PLAIN);
-                out.extend_from_slice(plaintext);
-                Ok(out)
+                // 禁止把缺少密钥的环境引擎静默降级为明文写入。旧 AGSPLAIN
+                // 数据仍可由 decrypt 只读，迁移必须通过显式命令完成。
+                bail!(
+                    "env 存储引擎未设置 {}，拒绝新写入；请设置 {}，或显式设置 AGS_CRYPTO_PROVIDER=system",
+                    ENV_VAR_NAME, ENV_VAR_NAME
+                );
             }
         }
     }
 
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        // 旧明文帧仅保留读取兼容，写入路径始终要求加密。
         if ciphertext.starts_with(MAGIC_PLAIN) {
             return Ok(ciphertext[MAGIC_PLAIN.len()..].to_vec());
         }
 
         if ciphertext.starts_with(MAGIC_V1) {
+            if ciphertext.len() < 5 + 1 + 12 + 16 {
+                bail!("Ciphertext too short (corrupted or truncated)");
+            }
+            let scheme = ciphertext[5];
+            if scheme != SCHEME_ENV {
+                bail!(
+                    "AGSV1 帧方案 {} 不属于 env 存储引擎；请使用匹配的 provider（system 帧方案为 1）",
+                    scheme
+                );
+            }
             let key = match &self.key {
                 Some(k) => k,
                 None => {
@@ -134,11 +156,6 @@ impl CryptoProvider for EnvCryptoProvider {
                 }
             };
 
-            if ciphertext.len() < 5 + 1 + 12 + 16 {
-                bail!("Ciphertext too short (corrupted or truncated)");
-            }
-
-            let _scheme = ciphertext[5];
             let nonce_bytes = &ciphertext[6..18];
             let encrypted_body = &ciphertext[18..];
 
@@ -165,7 +182,7 @@ impl CryptoProvider for EnvCryptoProvider {
             return Ok(decrypted);
         }
 
-        // Unframed raw fallback
+        // 无帧头旧数据仅保留读取兼容，迁移时会被重新加密。
         Ok(ciphertext.to_vec())
     }
 }
@@ -178,17 +195,24 @@ mod tests {
     static ENV_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn test_env_crypto_empty_key_is_plaintext() {
+    fn test_env_crypto_without_key_refuses_new_plaintext_writes() {
         let provider = EnvCryptoProvider::with_explicit_key(None);
         assert!(!provider.has_key());
-        assert_eq!(provider.description(), "env [Plaintext: AGS_KEY not set]");
+        assert_eq!(
+            provider.description(),
+            "env [Unavailable: AGS_KEY not set; new writes refused]"
+        );
 
         let plain = b"{\"user\":\"alice\"}";
-        let enc = provider.encrypt(plain).unwrap();
-        assert!(enc.starts_with(MAGIC_PLAIN));
+        let error = provider.encrypt(plain).unwrap_err().to_string();
+        assert!(error.contains("AGS_KEY"));
+        assert!(error.contains("拒绝新写入"));
 
-        let dec = provider.decrypt(&enc).unwrap();
-        assert_eq!(dec, plain);
+        // 旧写入的 AGSPLAIN 与无帧头快照仍保持只读兼容。
+        let mut framed = MAGIC_PLAIN.to_vec();
+        framed.extend_from_slice(plain);
+        assert_eq!(provider.decrypt(&framed).unwrap(), plain);
+        assert_eq!(provider.decrypt(plain).unwrap(), plain);
     }
 
     #[test]
@@ -216,7 +240,7 @@ mod tests {
 
         let prev_key = env::var(ENV_VAR_NAME).ok();
 
-        // 1. None set -> Plaintext
+        // 1. None set -> unavailable for new writes, legacy reads remain allowed.
         env::remove_var(ENV_VAR_NAME);
         let p_none = EnvCryptoProvider::new();
         assert!(!p_none.has_key());

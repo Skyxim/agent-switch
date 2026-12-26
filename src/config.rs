@@ -108,12 +108,10 @@ pub fn load_global_config(base_dir: &Path) -> Result<GlobalConfig> {
 }
 
 pub fn save_global_config(base_dir: &Path, config: &GlobalConfig) -> Result<()> {
-    fs::create_dir_all(base_dir)?;
+    crate::util::ensure_private_dir(base_dir)?;
     let path = base_dir.join("config.json");
     let content = serde_json::to_string_pretty(config)?;
-    let temp_path = base_dir.join("config.json.tmp");
-    fs::write(&temp_path, format!("{}\n", content))?;
-    fs::rename(&temp_path, path)?;
+    crate::util::atomic_write(&path, format!("{}\n", content).as_bytes())?;
     Ok(())
 }
 

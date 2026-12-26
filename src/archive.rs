@@ -3,22 +3,28 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use chrono::Utc;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::load_global_config;
-use crate::crypto::CryptoManager;
-use crate::util::atomic_write;
-use crate::vault::Store;
+use crate::crypto::plain::MAGIC_PLAIN;
+use crate::crypto::{CryptoManager, CryptoProvider};
+use crate::util::{atomic_write, ensure_private_dir};
+use crate::vault::{classify_snapshot, snapshot_aes_scheme, Registry, SnapshotFrame, Store};
 
 /// 备份文件魔数 (7 字节)
 pub const ARCHIVE_MAGIC: &[u8; 7] = b"AGSEXP1";
 /// 备份文件协议版本
 pub const ARCHIVE_VERSION: u8 = 0x01;
+/// 不兼容旧数据恢复包的独立魔数 (7 字节)
+pub const RECOVERY_MAGIC: &[u8; 7] = b"AGSREC1";
+/// 恢复包协议版本
+pub const RECOVERY_VERSION: u8 = 0x01;
 /// 随机 Salt 长度 (16 字节)
 pub const SALT_LEN: usize = 16;
 /// 随机 Nonce 长度 (12 字节)
@@ -60,6 +66,237 @@ pub struct AppArchiveData {
     pub registry: crate::vault::Registry,
     /// 账号 key -> Base64 编码的明文凭证字节
     pub accounts: HashMap<String, String>,
+}
+
+/// 不兼容旧数据的便携加密恢复包。文件内容只保存原始字节的 Base64，
+/// 不依赖当前机器的钥匙串，也不会把旧明文直接写入 backups/。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryBundle {
+    pub format_version: u32,
+    pub created_at: String,
+    pub agent: String,
+    /// 相对路径 -> Base64 编码的原始文件字节
+    pub files: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryImportReport {
+    pub agent: String,
+    pub restored_files: usize,
+    pub cleaned_existing: bool,
+    pub backup_path: Option<PathBuf>,
+}
+
+impl RecoveryBundle {
+    pub fn new(agent: impl Into<String>) -> Self {
+        Self {
+            format_version: 1,
+            created_at: Utc::now().to_rfc3339(),
+            agent: agent.into(),
+            files: HashMap::new(),
+        }
+    }
+
+    pub fn insert_file(&mut self, relative_path: impl Into<String>, raw_bytes: &[u8]) {
+        self.files
+            .insert(relative_path.into(), BASE64_STANDARD.encode(raw_bytes));
+    }
+
+    pub fn get_file(&self, relative_path: &str) -> Option<Result<Vec<u8>>> {
+        self.files.get(relative_path).map(|encoded| {
+            BASE64_STANDARD
+                .decode(encoded)
+                .map_err(|error| anyhow::anyhow!("恢复包文件 Base64 解码失败: {}", error))
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.format_version != 1 {
+            bail!(
+                "不支持的恢复包格式版本: {}（当前支持: 1）",
+                self.format_version
+            );
+        }
+        if self.agent.is_empty()
+            || self.agent == "."
+            || self.agent == ".."
+            || self.agent.contains(['/', '\\', '\0'])
+        {
+            bail!("恢复包中的 agent 标识无效");
+        }
+        if self.files.is_empty() {
+            bail!("恢复包不包含可恢复文件");
+        }
+        for relative_path in self.files.keys() {
+            validate_recovery_relative_path(relative_path)?;
+            if relative_path != "registry.json"
+                && !relative_path.starts_with("accounts/")
+                && !relative_path.starts_with("backups/")
+                && !relative_path.starts_with("other/")
+            {
+                bail!("恢复包包含不受支持的顶层路径: {}", relative_path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_recovery_relative_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') {
+        bail!("恢复包包含无效文件路径");
+    }
+    if path.starts_with('/') || path.contains(':') {
+        bail!("恢复包拒绝绝对路径或带盘符的文件路径");
+    }
+    let path = Path::new(path);
+    if path
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        bail!("恢复包拒绝包含 .. 或非普通组件的文件路径");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ValidatedRecoveryBundle {
+    agent: String,
+    snapshots: Vec<(String, Vec<u8>)>,
+}
+
+/// 所有恢复包结构与本地路径约束都在访问目标密钥库或创建目录前完成。
+fn validate_recovery_bundle(
+    bundle: &RecoveryBundle,
+    base_dir: &Path,
+) -> Result<ValidatedRecoveryBundle> {
+    bundle.validate()?;
+    let (store, agent_dir) = resolve_agent_store(base_dir, &bundle.agent);
+    validate_recovery_target_safety(base_dir, &agent_dir, &store)?;
+
+    let registry_bytes = bundle
+        .get_file("registry.json")
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("恢复包缺少 registry.json，无法确认恢复后的账号集合"))?;
+    let registry: Registry = serde_json::from_slice(&registry_bytes)
+        .context("恢复包中的 registry.json 不是有效注册表")?;
+    if registry.version != crate::vault::REGISTRY_VERSION {
+        bail!("恢复包中的注册表版本不受支持");
+    }
+    let mut expected_account_ids = std::collections::BTreeSet::new();
+    for account in &registry.accounts {
+        if account.key.is_empty() || account.key.contains(['\0', '\r', '\n']) {
+            bail!("恢复包中的注册表包含无效账号 key");
+        }
+        let file_id = recovery_file_id_for_key(&account.key);
+        if !expected_account_ids.insert(file_id) {
+            bail!("恢复包中的注册表存在重复账号快照映射");
+        }
+    }
+    for key in [registry.active.as_deref(), registry.previous.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !registry.accounts.iter().any(|account| account.key == key) {
+            bail!("恢复包中的注册表 active/previous 指向不存在的账号");
+        }
+    }
+
+    let mut snapshots = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for relative in bundle.files.keys() {
+        if relative == "registry.json" {
+            continue;
+        }
+        if relative.starts_with("backups/") || relative.starts_with("other/") {
+            continue;
+        }
+        let file_id = recovery_snapshot_file_id(relative)
+            .ok_or_else(|| anyhow::anyhow!("恢复包包含不受支持的文件路径: {}", relative))?;
+        if !seen_ids.insert(file_id.clone()) {
+            bail!("恢复包包含重复账号快照: {}", relative);
+        }
+        let bytes = bundle
+            .get_file(relative)
+            .ok_or_else(|| anyhow::anyhow!("恢复包缺少文件 {}", relative))?
+            .with_context(|| format!("恢复包文件 Base64 解码失败（{}）", relative))?;
+        snapshots.push((file_id, bytes));
+    }
+    if snapshots.is_empty() {
+        bail!("恢复包没有可安全恢复的账号快照");
+    }
+    if seen_ids != expected_account_ids {
+        bail!("恢复包的账号快照集合与 registry.json 不一致");
+    }
+
+    Ok(ValidatedRecoveryBundle {
+        agent: bundle.agent.clone(),
+        snapshots,
+    })
+}
+
+fn validate_recovery_target_safety(base_dir: &Path, agent_dir: &Path, store: &Store) -> Result<()> {
+    use std::path::Component;
+
+    let relative = agent_dir
+        .strip_prefix(base_dir)
+        .with_context(|| format!("恢复目标目录不在 AGS_HOME 内: {}", agent_dir.display()))?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        bail!("恢复目标目录路径无效");
+    }
+
+    let mut current = base_dir.to_path_buf();
+    if current.exists() && fs::symlink_metadata(&current)?.file_type().is_symlink() {
+        bail!("恢复目标根目录不能是符号链接: {}", current.display());
+    }
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!("恢复目标目录路径无效");
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!("恢复目标路径不能包含符号链接: {}", current.display());
+                }
+                if current == agent_dir {
+                    if !metadata.is_dir() {
+                        bail!("恢复目标路径不是目录: {}", current.display());
+                    }
+                } else if !metadata.is_dir() && metadata.is_file() {
+                    bail!("恢复目标路径的父级不是目录: {}", current.display());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    for path in [
+        store.registry_path(),
+        store.accounts_dir(),
+        store.snapshot_path("__ags_recovery_validation_path_probe__"),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("恢复目标不能是符号链接: {}", path.display())
+            }
+            Ok(metadata) if path == store.accounts_dir() && !metadata.is_dir() => {
+                bail!("恢复目标 accounts 路径不是目录: {}", path.display())
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn recovery_file_id_for_key(key: &str) -> String {
+    let hash = Sha256::digest(key.as_bytes());
+    hex::encode(&hash[..12])
 }
 
 impl AppArchiveData {
@@ -152,16 +389,21 @@ pub fn derive_key(password: &str, salt: &[u8; SALT_LEN]) -> [u8; 32] {
     pbkdf2_hmac_sha256(password.as_bytes(), salt, KDF_ITERATIONS)
 }
 
-/// 将 `ExportArchive` 数据打包并使用密码进行 AES-256-GCM 加密，封装为 `AGSEXP1` 格式二进制
-pub fn encrypt_archive(archive: &ExportArchive, password: &str) -> Result<Vec<u8>> {
-    let json_bytes = serde_json::to_vec(archive)
-        .map_err(|e| anyhow::anyhow!("归档数据序列化为 JSON 失败: {}", e))?;
-
+fn encrypt_container(
+    magic: &[u8; 7],
+    version: u8,
+    plaintext: &[u8],
+    password: &str,
+) -> Result<Vec<u8>> {
     let mut salt = [0u8; SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
+    OsRng
+        .try_fill_bytes(&mut salt)
+        .map_err(|e| anyhow::anyhow!("OS 安全随机源不可用: {}", e))?;
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    OsRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|e| anyhow::anyhow!("OS 安全随机源不可用: {}", e))?;
 
     let key = derive_key(password, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
@@ -169,12 +411,12 @@ pub fn encrypt_archive(archive: &ExportArchive, password: &str) -> Result<Vec<u8
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, json_bytes.as_slice())
+        .encrypt(nonce, plaintext)
         .map_err(|e| anyhow::anyhow!("AES-256-GCM 加密失败: {}", e))?;
 
     let mut output = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-    output.extend_from_slice(ARCHIVE_MAGIC);
-    output.push(ARCHIVE_VERSION);
+    output.extend_from_slice(magic);
+    output.push(version);
     output.extend_from_slice(&salt);
     output.extend_from_slice(&nonce_bytes);
     output.extend_from_slice(&ciphertext);
@@ -182,28 +424,35 @@ pub fn encrypt_archive(archive: &ExportArchive, password: &str) -> Result<Vec<u8
     Ok(output)
 }
 
-/// 校验 `AGSEXP1` 格式二进制文件，使用密码解密并解析出 `ExportArchive`
-pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
+fn decrypt_container(
+    magic: &[u8; 7],
+    version: u8,
+    data: &[u8],
+    password: &str,
+    label: &str,
+) -> Result<Vec<u8>> {
     if data.len() < HEADER_LEN {
-        bail!("无效的备份文件：数据长度过短");
+        bail!("无效的{}：数据长度过短", label);
     }
 
-    if &data[..7] != ARCHIVE_MAGIC {
-        bail!("无效的备份文件：文件头魔数不匹配");
+    if &data[..7] != magic {
+        bail!("无效的{}：文件头魔数不匹配", label);
     }
 
-    let version = data[7];
-    if version != ARCHIVE_VERSION {
+    let actual_version = data[7];
+    if actual_version != version {
+        let short_label = label.strip_suffix("文件").unwrap_or(label);
         bail!(
-            "不支持的备份版本: 0x{:02x}（当前支持: 0x{:02x}）",
-            version,
-            ARCHIVE_VERSION
+            "不支持的{}版本: 0x{:02x}（当前支持: 0x{:02x}）",
+            short_label,
+            actual_version,
+            version
         );
     }
 
     // AES-GCM tag 长度为 16 字节，总密文长度至少应包含 tag
     if data.len() < HEADER_LEN + 16 {
-        bail!("密码错误或备份文件已损坏");
+        bail!("密码错误或{}已损坏", label);
     }
 
     let mut salt = [0u8; SALT_LEN];
@@ -219,7 +468,21 @@ pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
 
     let decrypted = cipher
         .decrypt(nonce, ciphertext)
-        .map_err(|_| anyhow::anyhow!("密码错误或备份文件已损坏"))?;
+        .map_err(|_| anyhow::anyhow!("密码错误或{}已损坏", label))?;
+
+    Ok(decrypted)
+}
+
+/// 将 `ExportArchive` 数据打包并使用密码进行 AES-256-GCM 加密，封装为 `AGSEXP1` 格式二进制
+pub fn encrypt_archive(archive: &ExportArchive, password: &str) -> Result<Vec<u8>> {
+    let json_bytes = serde_json::to_vec(archive)
+        .map_err(|e| anyhow::anyhow!("归档数据序列化为 JSON 失败: {}", e))?;
+    encrypt_container(ARCHIVE_MAGIC, ARCHIVE_VERSION, &json_bytes, password)
+}
+
+/// 校验 `AGSEXP1` 格式二进制文件，使用密码解密并解析出 `ExportArchive`
+pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
+    let decrypted = decrypt_container(ARCHIVE_MAGIC, ARCHIVE_VERSION, data, password, "备份文件")?;
 
     let archive: ExportArchive = serde_json::from_slice(&decrypted)
         .map_err(|e| anyhow::anyhow!("备份数据解析失败: {}", e))?;
@@ -227,7 +490,22 @@ pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
     Ok(archive)
 }
 
-#[derive(Debug, Clone)]
+/// 将不兼容旧数据恢复包使用独立密码加密为 `AGSREC1` 格式。
+pub fn encrypt_recovery_bundle(bundle: &RecoveryBundle, password: &str) -> Result<Vec<u8>> {
+    let json_bytes = serde_json::to_vec(bundle)
+        .map_err(|e| anyhow::anyhow!("恢复包序列化为 JSON 失败: {}", e))?;
+    encrypt_container(RECOVERY_MAGIC, RECOVERY_VERSION, &json_bytes, password)
+}
+
+/// 使用密码解密 `AGSREC1` 恢复包。
+pub fn decrypt_recovery_bundle(data: &[u8], password: &str) -> Result<RecoveryBundle> {
+    let decrypted = decrypt_container(RECOVERY_MAGIC, RECOVERY_VERSION, data, password, "恢复包")?;
+    let bundle: RecoveryBundle = serde_json::from_slice(&decrypted)
+        .map_err(|e| anyhow::anyhow!("恢复包数据解析失败: {}", e))?;
+    Ok(bundle)
+}
+
+#[derive(Clone)]
 pub struct ExportOptions {
     pub base_dir: PathBuf,
     pub output_path: PathBuf,
@@ -255,6 +533,17 @@ impl ExportOptions {
     }
 }
 
+impl std::fmt::Debug for ExportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOptions")
+            .field("base_dir", &self.base_dir)
+            .field("output_path", &self.output_path)
+            .field("password", &"<REDACTED>")
+            .field("target_agents", &self.target_agents)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportReport {
     pub output_path: PathBuf,
@@ -264,7 +553,7 @@ pub struct ExportReport {
     pub file_size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImportOptions {
     pub base_dir: PathBuf,
     pub input_path: PathBuf,
@@ -288,6 +577,19 @@ impl ImportOptions {
 
     pub fn key(&self) -> &str {
         &self.password
+    }
+}
+
+impl std::fmt::Debug for ImportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportOptions")
+            .field("base_dir", &self.base_dir)
+            .field("input_path", &self.input_path)
+            .field("password", &"<REDACTED>")
+            .field("target_agents", &self.target_agents)
+            .field("clean_incompatible", &self.clean_incompatible)
+            .field("overwrite", &self.overwrite)
+            .finish()
     }
 }
 
@@ -339,13 +641,26 @@ pub fn check_agent_compatibility(
         Err(e) => return CompatibilityStatus::Incompatible(format!("注册表解析损坏: {}", e)),
     };
 
-    if reg.accounts.is_empty() {
-        return CompatibilityStatus::Clean;
-    }
-
+    let mut expected_snapshots = std::collections::BTreeSet::new();
     for acc in &reg.accounts {
         let snap_path = store.snapshot_path(&acc.key);
+        expected_snapshots.insert(snap_path.clone());
         if snap_path.exists() {
+            match fs::read(&snap_path).map(|bytes| classify_snapshot(&bytes)) {
+                Ok(SnapshotFrame::AesV1) => {}
+                Ok(SnapshotFrame::Plaintext) | Ok(SnapshotFrame::Unframed) => {
+                    return CompatibilityStatus::Incompatible(format!(
+                        "账号 '{}' 仍是旧明文或未加密封装，请先运行 `ags crypto migrate --preview` 迁移，或使用 --clean 清理",
+                        acc.key
+                    ));
+                }
+                Err(e) => {
+                    return CompatibilityStatus::Incompatible(format!(
+                        "无法读取账号 '{}' 凭据快照: {}",
+                        acc.key, e
+                    ));
+                }
+            }
             if let Err(e) = store.read_account(&acc.key, crypto) {
                 return CompatibilityStatus::Incompatible(format!(
                     "账号 '{}' 凭据无法使用当前本地密钥或引擎解密: {}",
@@ -360,51 +675,827 @@ pub fn check_agent_compatibility(
         }
     }
 
-    CompatibilityStatus::Compatible
-}
-
-/// 安全备份并清理指定 Agent 目录下的不兼容旧数据
-pub fn clean_and_reset_agent(agent_dir: &Path) -> Result<PathBuf> {
-    let ts = Utc::now().format("%Y%m%d_%H%M%S");
-    let backup_dir = agent_dir
-        .join("backups")
-        .join(format!("incompatible_{}", ts));
-    fs::create_dir_all(&backup_dir)?;
-
-    let store = Store::new(agent_dir.to_path_buf());
-    if store.registry_path().exists() {
-        let _ = fs::copy(store.registry_path(), backup_dir.join("registry.json"));
-        let _ = fs::remove_file(store.registry_path());
-    }
-
     let accounts_dir = store.accounts_dir();
     if accounts_dir.exists() {
-        let backup_accounts = backup_dir.join("accounts");
-        let _ = fs::create_dir_all(&backup_accounts);
-        if let Ok(entries) = fs::read_dir(&accounts_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Some(fname) = p.file_name() {
-                        let _ = fs::copy(&p, backup_accounts.join(fname));
+        match fs::read_dir(&accounts_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let is_file = entry
+                        .file_type()
+                        .map(|file_type| file_type.is_file())
+                        .unwrap_or(false);
+                    if is_file && !expected_snapshots.contains(&entry.path()) {
+                        return CompatibilityStatus::Incompatible(
+                            "凭据目录中存在未登记的孤立快照文件，无法确认其来源和密钥".to_string(),
+                        );
                     }
-                    let _ = fs::remove_file(&p);
                 }
+            }
+            Err(e) => {
+                return CompatibilityStatus::Incompatible(format!("无法读取凭据目录: {}", e));
             }
         }
     }
 
-    Ok(backup_dir)
+    let mut backup_files = Vec::new();
+    if let Err(e) = collect_files_recursive(&store.backups_dir(), &mut backup_files) {
+        return CompatibilityStatus::Incompatible(format!("无法检查备份目录: {}", e));
+    }
+    for path in backup_files {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return CompatibilityStatus::Incompatible(format!(
+                    "无法读取备份文件 {}: {}",
+                    path.display(),
+                    e
+                ));
+            }
+        };
+        if bytes.starts_with(ARCHIVE_MAGIC) || bytes.starts_with(RECOVERY_MAGIC) {
+            continue;
+        }
+        match classify_snapshot(&bytes) {
+            SnapshotFrame::AesV1 => {}
+            SnapshotFrame::Plaintext | SnapshotFrame::Unframed => {
+                return CompatibilityStatus::Incompatible(format!(
+                    "备份目录存在旧明文或未加密封装文件 {}，请先运行 `ags crypto migrate --preview`，或使用 --clean 将其纳入加密恢复包后清理",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if reg.accounts.is_empty() && !store.backups_dir().exists() {
+        CompatibilityStatus::Clean
+    } else if reg.accounts.is_empty() {
+        // 只有旧备份被纳入检查且没有账号时，仍按兼容处理（clean 后迁移）。
+        CompatibilityStatus::Compatible
+    } else {
+        CompatibilityStatus::Compatible
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupKind {
+    PortableArchive,
+    RawRecovery,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedBackup {
+    dir: PathBuf,
+    file: PathBuf,
+    bytes: Vec<u8>,
+    kind: BackupKind,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedAgentImport {
+    agent: String,
+    agent_dir: PathBuf,
+    store: Store,
+    clean_required: bool,
+    backup: Option<PreparedBackup>,
+    credentials: Vec<(String, Vec<u8>)>,
+    updated_registry: Registry,
+    app_new: usize,
+    app_merged: usize,
+}
+
+#[derive(Debug)]
+struct AgentRollback {
+    store: Store,
+    registry: Option<Vec<u8>>,
+    accounts: BTreeMap<PathBuf, Vec<u8>>,
+    backups: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("无法读取目录: {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn capture_tree(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = Vec::new();
+    collect_files_recursive(dir, &mut files)?;
+    let mut captured = BTreeMap::new();
+    for path in files {
+        let bytes =
+            fs::read(&path).with_context(|| format!("无法读取导入前文件: {}", path.display()))?;
+        captured.insert(path, bytes);
+    }
+    Ok(captured)
+}
+
+fn restore_tree(dir: &Path, saved: &BTreeMap<PathBuf, Vec<u8>>, label: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if dir.exists() {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(value) => value,
+                        Err(error) => {
+                            errors.push(format!("读取待回滚{}目录失败: {}", label, error));
+                            continue;
+                        }
+                    };
+                    if entry
+                        .file_type()
+                        .map(|file_type| file_type.is_file())
+                        .unwrap_or(false)
+                        && !saved.contains_key(&entry.path())
+                    {
+                        if let Err(error) = fs::remove_file(entry.path()) {
+                            errors.push(format!(
+                                "移除本次新增{}失败（{}）: {}",
+                                label,
+                                entry.path().display(),
+                                error
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("读取待回滚{}目录失败: {}", label, error)),
+        }
+    }
+    for (path, bytes) in saved {
+        if let Err(error) = atomic_write(path, bytes) {
+            errors.push(format!(
+                "恢复{}失败（{}）: {}",
+                label,
+                path.display(),
+                error
+            ));
+        }
+    }
+    errors
+}
+
+impl AgentRollback {
+    fn capture(store: &Store) -> Result<Self> {
+        let registry = if store.registry_path().exists() {
+            Some(fs::read(store.registry_path()).with_context(|| {
+                format!("无法读取导入前注册表: {}", store.registry_path().display())
+            })?)
+        } else {
+            None
+        };
+
+        let accounts = capture_tree(&store.accounts_dir())?;
+        let backups = capture_tree(&store.backups_dir())?;
+
+        Ok(Self {
+            store: store.clone(),
+            registry,
+            accounts,
+            backups,
+        })
+    }
+
+    fn restore(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        let registry_path = self.store.registry_path();
+        let registry_result = match &self.registry {
+            Some(bytes) => atomic_write(&registry_path, bytes),
+            None if registry_path.exists() => fs::remove_file(&registry_path).map_err(Into::into),
+            None => Ok(()),
+        };
+        if let Err(error) = registry_result {
+            errors.push(format!("恢复注册表失败: {}", error));
+        }
+
+        errors.extend(restore_tree(
+            &self.store.accounts_dir(),
+            &self.accounts,
+            "快照",
+        ));
+        errors.extend(restore_tree(
+            &self.store.backups_dir(),
+            &self.backups,
+            "备份",
+        ));
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!(errors.join("；"))
+        }
+    }
+}
+
+fn resolve_agent_store(base_dir: &Path, agent: &str) -> (Store, PathBuf) {
+    if let Some(agent_app) = crate::agent::get_agent(agent) {
+        let store = agent_app.default_store(base_dir);
+        let dir = store.dir().to_path_buf();
+        (store, dir)
+    } else {
+        let dir = base_dir.join(agent);
+        (Store::new(dir.clone()), dir)
+    }
+}
+
+fn unique_backup_dir(agent_dir: &Path, prefix: &str) -> PathBuf {
+    // 仅规划路径；真正的私有目录必须留到全部预检成功后创建，避免失败导入
+    // 在本地留下空目录等副作用。
+    let backups_root = agent_dir.join("backups");
+    let mut candidate = backups_root.join(prefix);
+    let mut suffix = 1usize;
+    while candidate.exists() {
+        candidate = backups_root.join(format!("{}_{}", prefix, suffix));
+        suffix += 1;
+    }
+    candidate
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    ensure_private_dir(path).with_context(|| format!("无法创建私有备份目录: {}", path.display()))
+}
+
+fn ensure_import_target_secure(crypto: &dyn CryptoProvider) -> Result<()> {
+    let probe = b"agent-switch import probe";
+    let encrypted = crypto
+        .encrypt(probe)
+        .context("无法使用当前目标存储引擎的 AES-256-GCM 加密凭据：请检查系统凭据库是否可用，或显式配置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY")?;
+    if classify_snapshot(&encrypted) != SnapshotFrame::AesV1
+        || !matches!(snapshot_aes_scheme(&encrypted), Some(1) | Some(2))
+    {
+        bail!("当前目标存储引擎未启用 AES-256-GCM，拒绝将凭据以明文写入");
+    }
+    let decrypted = crypto
+        .decrypt(&encrypted)
+        .context("无法验证目标存储引擎的加密结果")?;
+    if decrypted != probe {
+        bail!("目标存储引擎加密自检失败：解密结果不一致");
+    }
+    Ok(())
+}
+
+fn build_raw_recovery_bundle(agent_dir: &Path, agent: &str) -> Result<RecoveryBundle> {
+    let store = Store::new(agent_dir.to_path_buf());
+    let mut bundle = RecoveryBundle::new(agent);
+    if store.registry_path().exists() {
+        let bytes = fs::read(store.registry_path()).with_context(|| {
+            format!("无法读取待恢复注册表: {}", store.registry_path().display())
+        })?;
+        bundle.insert_file("registry.json", &bytes);
+    }
+
+    let mut captured = Vec::new();
+    collect_files_recursive(&store.accounts_dir(), &mut captured)?;
+    collect_files_recursive(&store.backups_dir(), &mut captured)?;
+    captured.sort();
+    for path in captured {
+        let relative = path
+            .strip_prefix(agent_dir)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                format!(
+                    "other/{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )
+            });
+        let bytes = fs::read(&path)
+            .with_context(|| format!("无法读取待恢复凭据文件: {}", path.display()))?;
+        bundle.insert_file(relative, &bytes);
+    }
+    Ok(bundle)
+}
+
+fn build_portable_backup(
+    store: &Store,
+    agent: &str,
+    registry: &Registry,
+    local_crypto: &dyn CryptoProvider,
+) -> Result<ExportArchive> {
+    let mut backup_archive = ExportArchive::new();
+    let mut app_data = AppArchiveData::new(registry.clone());
+    for account in &registry.accounts {
+        let raw = store
+            .read_account(&account.key, local_crypto)
+            .with_context(|| {
+                format!(
+                    "无法解密导入前本地账号 '{}'，拒绝创建不完整恢复包",
+                    account.key
+                )
+            })?;
+        app_data.insert_credential(&account.key, &raw);
+    }
+    backup_archive.apps.insert(agent.to_string(), app_data);
+    Ok(backup_archive)
+}
+
+fn remove_agent_state(store: &Store, keep_backup_dir: Option<&Path>) -> Result<()> {
+    let registry_path = store.registry_path();
+    if registry_path.exists() {
+        fs::remove_file(&registry_path)
+            .with_context(|| format!("无法清理不兼容注册表: {}", registry_path.display()))?;
+    }
+
+    for (dir, label) in [
+        (store.accounts_dir(), "不兼容凭据"),
+        (store.backups_dir(), "旧备份"),
+    ] {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(&dir)
+            .with_context(|| format!("无法读取{}目录: {}", label, dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if keep_backup_dir.is_some_and(|keep| path == keep) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                // 保持保留目录链不变，其余备份子目录一并清理。
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("无法清理{}: {}", label, path.display()))?;
+            } else {
+                fs::remove_file(&path)
+                    .with_context(|| format!("无法清理{}: {}", label, path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_agent_import(
+    opts: &ImportOptions,
+    agent: &str,
+    app_data: &AppArchiveData,
+    local_crypto: &dyn CryptoProvider,
+) -> Result<PreparedAgentImport> {
+    let (store, agent_dir) = resolve_agent_store(&opts.base_dir, agent);
+    let compat = check_agent_compatibility(&agent_dir, local_crypto);
+
+    let clean_required = match &compat {
+        CompatibilityStatus::Incompatible(reason) => {
+            if !opts.clean_incompatible {
+                bail!(
+                    "检测到应用 [{}] 本地数据不兼容 (原因: {})。请确认是否清理重置后再导入（或使用 --clean 参数）",
+                    agent,
+                    reason
+                );
+            }
+            true
+        }
+        CompatibilityStatus::Compatible | CompatibilityStatus::Clean => false,
+    };
+
+    let base_registry = if clean_required {
+        Registry::default()
+    } else {
+        store
+            .load_registry()
+            .with_context(|| format!("无法读取应用 [{}] 的本地注册表", agent))?
+    };
+
+    let mut decoded = Vec::with_capacity(app_data.registry.accounts.len());
+    for account in &app_data.registry.accounts {
+        let raw = match app_data.get_credential(&account.key) {
+            Some(result) => result.with_context(|| {
+                format!(
+                    "归档中账号 '{}' 的凭据编码无效 (agent: '{}')",
+                    account.key, agent
+                )
+            })?,
+            None => bail!(
+                "归档中账号 '{}' 缺少凭据数据 (agent: '{}')",
+                account.key,
+                agent
+            ),
+        };
+        decoded.push((account.clone(), raw));
+    }
+
+    let mut updated_registry = base_registry.clone();
+    let mut credentials = Vec::new();
+    let mut app_new = 0usize;
+    let mut app_merged = 0usize;
+
+    for (account, raw) in decoded {
+        let is_existing = updated_registry
+            .find_by_key_or_email(&account.key, &account.email)
+            .is_some();
+        if is_existing && !opts.overwrite {
+            continue;
+        }
+        let key = account.key.clone();
+        let (is_update, _) = updated_registry.add_or_update(account);
+        if is_update {
+            app_merged += 1;
+        } else {
+            app_new += 1;
+        }
+        credentials.push((key, raw));
+    }
+
+    if updated_registry.active.is_none() {
+        updated_registry.active = app_data.registry.active.clone();
+    }
+
+    let backup = match &compat {
+        CompatibilityStatus::Clean => None,
+        CompatibilityStatus::Compatible => {
+            let backup_archive =
+                build_portable_backup(&store, agent, &base_registry, local_crypto)?;
+            let bytes = encrypt_archive(&backup_archive, &opts.password)?;
+            let ts = Utc::now().format("%Y%m%d_%H%M%S_%f");
+            let dir = unique_backup_dir(&agent_dir, &format!("pre_import_{}", ts));
+            let file = dir.join("recovery.agx");
+            Some(PreparedBackup {
+                dir,
+                file,
+                bytes,
+                kind: BackupKind::PortableArchive,
+            })
+        }
+        CompatibilityStatus::Incompatible(_) => {
+            let bundle = build_raw_recovery_bundle(&agent_dir, agent)?;
+            let bytes = encrypt_recovery_bundle(&bundle, &opts.password)?;
+            let ts = Utc::now().format("%Y%m%d_%H%M%S_%f");
+            let dir = unique_backup_dir(&agent_dir, &format!("incompatible_{}", ts));
+            let file = dir.join("recovery.agsrec");
+            Some(PreparedBackup {
+                dir,
+                file,
+                bytes,
+                kind: BackupKind::RawRecovery,
+            })
+        }
+    };
+
+    Ok(PreparedAgentImport {
+        agent: agent.to_string(),
+        agent_dir,
+        store,
+        clean_required,
+        backup,
+        credentials,
+        updated_registry,
+        app_new,
+        app_merged,
+    })
+}
+
+fn verify_backup_file(backup: &PreparedBackup, password: &str) -> Result<()> {
+    let written = fs::read(&backup.file)
+        .with_context(|| format!("无法重新读取恢复包: {}", backup.file.display()))?;
+    match backup.kind {
+        BackupKind::PortableArchive => {
+            decrypt_archive(&written, password)
+                .with_context(|| format!("无法校验预导入恢复包: {}", backup.file.display()))?;
+        }
+        BackupKind::RawRecovery => {
+            decrypt_recovery_bundle(&written, password)
+                .with_context(|| format!("无法校验不兼容数据恢复包: {}", backup.file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_import(
+    rollbacks: &[AgentRollback],
+    created_backups: &[PathBuf],
+    error: anyhow::Error,
+) -> Result<ImportReport> {
+    let mut rollback_errors = Vec::new();
+    for rollback in rollbacks.iter().rev() {
+        if let Err(restore_error) = rollback.restore() {
+            rollback_errors.push(format!(
+                "恢复 {} 失败: {}",
+                rollback.store.dir().display(),
+                restore_error
+            ));
+        }
+    }
+
+    if !rollback_errors.is_empty() {
+        let retained = created_backups
+            .iter()
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        let retained_note = if retained.is_empty() {
+            "未能找到本次生成的恢复包，请检查 backups/ 目录".to_string()
+        } else {
+            format!("本次恢复包已保留：{}", retained.join("、"))
+        };
+        return Err(error.context(format!(
+            "导入失败，且回滚未完全成功：{}；{}",
+            rollback_errors.join("；"),
+            retained_note
+        )));
+    }
+
+    let mut cleanup_errors = Vec::new();
+    for backup_dir in created_backups.iter().rev() {
+        if backup_dir.exists() {
+            if let Err(cleanup_error) = fs::remove_dir_all(backup_dir) {
+                cleanup_errors.push(format!(
+                    "清理本次备份 {} 失败: {}",
+                    backup_dir.display(),
+                    cleanup_error
+                ));
+            }
+        }
+    }
+
+    if cleanup_errors.is_empty() {
+        Err(error.context("导入失败，已回滚本次导入产生的本地变更"))
+    } else {
+        Err(error.context(format!(
+            "导入失败，本地变更已回滚，但清理本次备份未完全成功：{}",
+            cleanup_errors.join("；")
+        )))
+    }
+}
+
+fn rollback_recovery_import(
+    rollback: &AgentRollback,
+    backup_dir: Option<&Path>,
+    error: anyhow::Error,
+) -> Result<RecoveryImportReport> {
+    match rollback.restore() {
+        Ok(()) => {
+            if let Some(dir) = backup_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Err(error.context("恢复失败，已回滚本次本地变更"))
+        }
+        Err(restore_error) => {
+            let retained = backup_dir
+                .filter(|path| path.exists())
+                .map(|path| format!("；本次备份已保留：{}", path.display()))
+                .unwrap_or_else(|| "；未能找到本次生成的恢复备份".to_string());
+            Err(error.context(format!(
+                "恢复失败且自动回滚未完全成功：{}{}",
+                restore_error, retained
+            )))
+        }
+    }
+}
+
+fn restore_recovery_bundle_with_crypto(
+    base_dir: &Path,
+    input_path: &Path,
+    password: &str,
+    local_crypto: &dyn CryptoProvider,
+) -> Result<RecoveryImportReport> {
+    if password.trim().is_empty() {
+        bail!("恢复必须提供独立的解密口令，且不能为空");
+    }
+    if !input_path.exists() {
+        bail!("恢复包不存在: {}", input_path.display());
+    }
+    let encrypted = fs::read(input_path)
+        .with_context(|| format!("无法读取恢复包: {}", input_path.display()))?;
+    let bundle = decrypt_recovery_bundle(&encrypted, password)?;
+    let validated = validate_recovery_bundle(&bundle, base_dir)?;
+
+    // 恢复包可能来自不可信设备；在创建备份或改动任何目标目录前确认当前
+    // 目标引擎会生成 AES-256-GCM，而不是把旧明文恢复出来。
+    ensure_import_target_secure(local_crypto)?;
+
+    let agent = validated.agent.clone();
+    let (store, agent_dir) = resolve_agent_store(base_dir, &agent);
+    let agent_dir_existed = agent_dir.exists();
+
+    let registry_bytes = bundle
+        .get_file("registry.json")
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("恢复包缺少 registry.json"))?;
+    let mut snapshot_files = Vec::new();
+    for (file_id, bytes) in &validated.snapshots {
+        let relative = format!("accounts/{}.json", file_id);
+        let plaintext = decode_recovery_snapshot(bytes, local_crypto)
+            .with_context(|| format!("无法解密恢复包中的快照（{}）", relative))?;
+        let encrypted = local_crypto
+            .encrypt(&plaintext)
+            .with_context(|| format!("无法使用当前目标引擎重新加密恢复快照（{}）", relative))?;
+        verify_secure_snapshot(&encrypted)?;
+        if local_crypto.decrypt(&encrypted)? != plaintext {
+            bail!("恢复快照加密自检失败：解密结果不一致");
+        }
+        let path = store.accounts_dir().join(format!("{}.json", file_id));
+        snapshot_files.push((path, plaintext));
+    }
+    if !agent_dir.exists() {
+        fs::create_dir_all(&agent_dir)
+            .with_context(|| format!("无法创建恢复目标目录: {}", agent_dir.display()))?;
+    }
+
+    let before = AgentRollback::capture(&store)?;
+    let backup_dir = (!before.accounts.is_empty() || before.registry.is_some()).then(|| {
+        unique_backup_dir(
+            &agent_dir,
+            &format!("pre_recovery_{}", Utc::now().format("%Y%m%d_%H%M%S_%f")),
+        )
+    });
+    let mut backup_path = None;
+    if let Some(dir) = &backup_dir {
+        if let Err(error) = create_private_dir(dir) {
+            let result = rollback_recovery_import(&before, None, error);
+            if !agent_dir_existed {
+                let _ = fs::remove_dir_all(&agent_dir);
+            }
+            return result;
+        }
+        let raw = match build_raw_recovery_bundle(&agent_dir, &agent) {
+            Ok(raw) => raw,
+            Err(error) => {
+                let result = rollback_recovery_import(&before, None, error);
+                if !agent_dir_existed {
+                    let _ = fs::remove_dir_all(&agent_dir);
+                }
+                return result;
+            }
+        };
+        let encrypted_backup = match encrypt_recovery_bundle(&raw, password) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let result = rollback_recovery_import(&before, Some(dir), error);
+                if !agent_dir_existed {
+                    let _ = fs::remove_dir_all(&agent_dir);
+                }
+                return result;
+            }
+        };
+        let file = dir.join("recovery.agsrec");
+        if let Err(error) = atomic_write(&file, &encrypted_backup) {
+            let result = rollback_recovery_import(&before, Some(dir), error);
+            if !agent_dir_existed {
+                let _ = fs::remove_dir_all(&agent_dir);
+            }
+            return result;
+        }
+        let check = match fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let result = rollback_recovery_import(&before, Some(dir), error.into());
+                if !agent_dir_existed {
+                    let _ = fs::remove_dir_all(&agent_dir);
+                }
+                return result;
+            }
+        };
+        if let Err(error) = decrypt_recovery_bundle(&check, password) {
+            let result = rollback_recovery_import(&before, Some(dir), error);
+            if !agent_dir_existed {
+                let _ = fs::remove_dir_all(&agent_dir);
+            }
+            return result;
+        }
+        backup_path = Some(file);
+    }
+
+    let apply = (|| -> Result<()> {
+        for (path, bytes) in &snapshot_files {
+            let encrypted = local_crypto.encrypt(bytes)?;
+            verify_secure_snapshot(&encrypted)?;
+            atomic_write(path, &encrypted)?;
+        }
+        atomic_write(&store.registry_path(), &registry_bytes)?;
+        Ok(())
+    })();
+
+    if let Err(error) = apply {
+        let result = rollback_recovery_import(&before, backup_dir.as_deref(), error);
+        if !agent_dir_existed {
+            let _ = fs::remove_dir_all(&agent_dir);
+        }
+        return result;
+    }
+
+    // 重新从磁盘验证每份新写入快照均能被目标引擎解密且内容一致。
+    let verify = (|| -> Result<()> {
+        for (path, expected) in &snapshot_files {
+            let actual = fs::read(path)
+                .with_context(|| format!("无法重新读取恢复快照: {}", path.display()))?;
+            verify_secure_snapshot(&actual)?;
+            let plaintext = local_crypto
+                .decrypt(&actual)
+                .with_context(|| format!("恢复后无法解密快照: {}", path.display()))?;
+            if plaintext != *expected {
+                bail!("恢复后校验失败：快照内容不一致");
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = verify {
+        let result = rollback_recovery_import(&before, backup_dir.as_deref(), error);
+        if !agent_dir_existed {
+            let _ = fs::remove_dir_all(&agent_dir);
+        }
+        return result;
+    }
+
+    Ok(RecoveryImportReport {
+        agent,
+        restored_files: snapshot_files.len(),
+        cleaned_existing: false,
+        backup_path,
+    })
+}
+
+/// 只读取文件头，拒绝把未知/明文格式交给普通导入或恢复流程。
+pub fn inspect_import_input(input_path: &Path) -> Result<ImportInputKind> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(input_path)
+        .with_context(|| format!("无法读取备份文件: {}", input_path.display()))?;
+    let mut magic = [0u8; 7];
+    file.read_exact(&mut magic)
+        .with_context(|| format!("无法识别备份文件格式: {}", input_path.display()))?;
+    if &magic == ARCHIVE_MAGIC {
+        Ok(ImportInputKind::PortableArchive)
+    } else if &magic == RECOVERY_MAGIC {
+        Ok(ImportInputKind::RawRecovery)
+    } else {
+        bail!(
+            "无法识别备份文件格式（需要 AGSEXP1 或 AGSREC1 头）: {}",
+            input_path.display()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportInputKind {
+    PortableArchive,
+    RawRecovery,
+}
+
+fn recovery_snapshot_file_id(relative_path: &str) -> Option<String> {
+    let stripped = relative_path.strip_prefix("accounts/")?;
+    let file_name = stripped.strip_suffix(".json")?;
+    if file_name.is_empty()
+        || file_name.len() != 24
+        || !file_name.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(file_name.to_ascii_lowercase())
+}
+
+fn decode_recovery_snapshot(raw: &[u8], local_crypto: &dyn CryptoProvider) -> Result<Vec<u8>> {
+    let plaintext = match classify_snapshot(raw) {
+        SnapshotFrame::Plaintext => raw[MAGIC_PLAIN.len()..].to_vec(),
+        SnapshotFrame::Unframed => raw.to_vec(),
+        SnapshotFrame::AesV1 => local_crypto
+            .decrypt(raw)
+            .with_context(|| {
+                "恢复包中的 AGSV1 快照无法使用当前密钥解密（需要原机器 AGS_KEY/系统凭据库，或先在原机器运行 `ags export`）"
+            })?,
+    };
+    // 旧快照应始终是 JSON 对象；拒绝把任意二进制内容当凭据重新加密。
+    let value: serde_json::Value =
+        serde_json::from_slice(&plaintext).context("恢复包中的账号快照不是有效 JSON")?;
+    if !value.is_object() {
+        bail!("恢复包中的账号快照不是 JSON 对象");
+    }
+    Ok(plaintext)
+}
+
+fn verify_secure_snapshot(bytes: &[u8]) -> Result<()> {
+    if classify_snapshot(bytes) != SnapshotFrame::AesV1
+        || !matches!(snapshot_aes_scheme(bytes), Some(1) | Some(2))
+    {
+        bail!("目标存储引擎未生成受支持的 AES-256-GCM 快照");
+    }
+    Ok(())
 }
 
 /// 导出存储无关且高强度口令加密的便携迁移归档包
 pub fn run_export(opts: &ExportOptions) -> Result<ExportReport> {
+    let global_config = load_global_config(&opts.base_dir)?;
+    let crypto = CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
+    run_export_with_crypto(opts, &*crypto)
+}
+
+pub(crate) fn run_export_with_crypto(
+    opts: &ExportOptions,
+    crypto: &dyn CryptoProvider,
+) -> Result<ExportReport> {
     if opts.password.trim().is_empty() {
         bail!("导出必须提供独立的加密口令，且不能为空");
     }
-
-    let global_config = load_global_config(&opts.base_dir).unwrap_or_default();
-    let crypto = CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
 
     let mut archive = ExportArchive::new();
     let mut total_accounts = 0;
@@ -412,23 +1503,15 @@ pub fn run_export(opts: &ExportOptions) -> Result<ExportReport> {
     let mut agent_counts = std::collections::HashMap::new();
 
     for agent in &opts.target_agents {
-        let (store, agent_dir) = if let Some(agent_app) = crate::agent::get_agent(agent) {
-            let st = agent_app.default_store(&opts.base_dir);
-            let dir = st.dir().to_path_buf();
-            (st, dir)
-        } else {
-            let dir = opts.base_dir.join(agent);
-            (Store::new(dir.clone()), dir)
-        };
+        let (store, agent_dir) = resolve_agent_store(&opts.base_dir, agent);
 
         if !agent_dir.exists() {
             continue;
         }
 
-        let reg = match store.load_registry() {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        let reg = store.load_registry().with_context(|| {
+            format!("无法读取应用 '{}' 的本地注册表，拒绝生成不完整导出", agent)
+        })?;
 
         if reg.accounts.is_empty() {
             continue;
@@ -437,7 +1520,7 @@ pub fn run_export(opts: &ExportOptions) -> Result<ExportReport> {
         let mut app_data = AppArchiveData::new(reg.clone());
         let mut count = 0;
         for acc in &reg.accounts {
-            let raw_bytes = store.read_account(&acc.key, &*crypto).with_context(|| {
+            let raw_bytes = store.read_account(&acc.key, crypto).with_context(|| {
                 format!("无法读取并解密账号 '{}' (agent: '{}')", acc.key, agent)
             })?;
             app_data.insert_credential(&acc.key, &raw_bytes);
@@ -463,8 +1546,8 @@ pub fn run_export(opts: &ExportOptions) -> Result<ExportReport> {
     atomic_write(&opts.output_path, &encrypted_bytes)?;
 
     let file_size = fs::metadata(&opts.output_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+        .with_context(|| format!("无法读取导出文件元数据: {}", opts.output_path.display()))?
+        .len();
 
     Ok(ExportReport {
         output_path: opts.output_path.clone(),
@@ -477,6 +1560,43 @@ pub fn run_export(opts: &ExportOptions) -> Result<ExportReport> {
 
 /// 导入便携归档包，自动按当前目标机器的存储引擎重加密，并安全处理不兼容数据
 pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
+    let global_config = load_global_config(&opts.base_dir)?;
+    let local_crypto =
+        CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
+    run_import_with_crypto(opts, &*local_crypto)
+}
+
+/// 导入独立的 `AGSREC1` 不兼容数据恢复包，并将其中旧快照转换为当前安全引擎。
+///
+/// `AGSREC1` 文件使用独立密码加密，不依赖原机器的 Keychain/AGS_KEY，因此可跨设备
+/// 恢复。任何明文、旧密钥快照都不会直接写回；恢复前先验证当前目标引擎为
+/// AES-256-GCM，并保存一份本次操作的加密恢复备份。
+pub fn restore_recovery_bundle(opts: &ImportOptions) -> Result<RecoveryImportReport> {
+    let global_config = load_global_config(&opts.base_dir)?;
+    let local_crypto =
+        CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
+    restore_recovery_bundle_with_crypto(
+        &opts.base_dir,
+        &opts.input_path,
+        &opts.password,
+        &*local_crypto,
+    )
+}
+
+/// 仅解密恢复包并返回其中的 agent；用于 `--agent` 预检，不写任何目标文件。
+pub fn recovery_bundle_agent(input_path: &Path, password: &str) -> Result<String> {
+    if password.trim().is_empty() {
+        bail!("恢复必须提供独立的解密口令，且不能为空");
+    }
+    let encrypted = fs::read(input_path)
+        .with_context(|| format!("无法读取恢复包: {}", input_path.display()))?;
+    Ok(decrypt_recovery_bundle(&encrypted, password)?.agent)
+}
+
+pub(crate) fn run_import_with_crypto(
+    opts: &ImportOptions,
+    local_crypto: &dyn CryptoProvider,
+) -> Result<ImportReport> {
     if opts.password.trim().is_empty() {
         bail!("导入必须提供独立的解密口令，且不能为空");
     }
@@ -487,123 +1607,122 @@ pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
 
     let encrypted_data = fs::read(&opts.input_path)
         .with_context(|| format!("无法读取备份文件: {}", opts.input_path.display()))?;
-
     let archive = decrypt_archive(&encrypted_data, &opts.password)?;
 
-    let global_config = load_global_config(&opts.base_dir).unwrap_or_default();
-    let local_crypto =
-        CryptoManager::create_provider(global_config.crypto_provider.as_deref(), None);
+    // 在任何备份、清理或写入前确认目标引擎确实会加密。
+    ensure_import_target_secure(local_crypto)?;
 
-    let ts = Utc::now().format("%Y%m%d_%H%M%S");
+    let mut selected: Vec<(&String, &AppArchiveData)> = archive
+        .apps
+        .iter()
+        .filter(|(agent, _)| {
+            opts.target_agents
+                .as_ref()
+                .map(|targets| targets.contains(agent))
+                .unwrap_or(true)
+        })
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(b.0));
+
+    // 全部预检 + 恢复包构造均在内存中完成，任何一项失败都不会留下半成品备份。
+    let mut prepared = Vec::with_capacity(selected.len());
+    for (agent, app_data) in selected {
+        prepared.push(prepare_agent_import(opts, agent, app_data, local_crypto)?);
+    }
+
     let mut imported_agents = Vec::new();
     let mut agent_details = std::collections::HashMap::new();
     let mut total_accounts = 0;
     let mut total_new = 0;
     let mut total_merged = 0;
     let mut backup_dirs = Vec::new();
+    let mut backup_paths = Vec::new();
     let mut cleaned_agents = Vec::new();
 
-    for (agent, app_data) in &archive.apps {
-        if let Some(ref targets) = opts.target_agents {
-            if !targets.contains(agent) {
-                continue;
+    let mut rollbacks = Vec::new();
+    let mut created_backups = Vec::new();
+
+    for item in &prepared {
+        let rollback = match AgentRollback::capture(&item.store) {
+            Ok(value) => value,
+            Err(error) => return rollback_import(&rollbacks, &created_backups, error),
+        };
+        rollbacks.push(rollback);
+
+        if let Some(backup) = &item.backup {
+            if let Err(error) = create_private_dir(&backup.dir) {
+                return rollback_import(&rollbacks, &created_backups, error);
+            }
+            created_backups.push(backup.dir.clone());
+            if let Err(error) = atomic_write(&backup.file, &backup.bytes) {
+                return rollback_import(&rollbacks, &created_backups, error);
+            }
+            if let Err(error) = verify_backup_file(backup, &opts.password) {
+                return rollback_import(&rollbacks, &created_backups, error);
             }
         }
 
-        let (store, agent_dir) = if let Some(agent_app) = crate::agent::get_agent(agent) {
-            let st = agent_app.default_store(&opts.base_dir);
-            let dir = st.dir().to_path_buf();
-            (st, dir)
-        } else {
-            let dir = opts.base_dir.join(agent);
-            (Store::new(dir.clone()), dir)
-        };
+        if item.clean_required {
+            let keep_backup = item.backup.as_ref().map(|backup| backup.dir.as_path());
+            if let Err(error) = remove_agent_state(&item.store, keep_backup) {
+                return rollback_import(&rollbacks, &created_backups, error);
+            }
+        }
 
-        let compat = check_agent_compatibility(&agent_dir, &*local_crypto);
-        match compat {
-            CompatibilityStatus::Incompatible(reason) => {
-                if opts.clean_incompatible {
-                    let b = clean_and_reset_agent(&agent_dir)?;
-                    backup_dirs.push(b);
-                    cleaned_agents.push(agent.clone());
-                } else {
-                    bail!(
-                        "检测到应用 [{}] 本地数据不兼容 (原因: {})。请确认是否清理重置后再导入（或使用 --clean 参数）",
-                        agent,
-                        reason
+        if let Err(error) = fs::create_dir_all(&item.agent_dir) {
+            return rollback_import(
+                &rollbacks,
+                &created_backups,
+                anyhow::Error::new(error).context(format!("无法创建应用目录: {}", item.agent)),
+            );
+        }
+
+        for (key, raw) in &item.credentials {
+            if let Err(error) = item.store.write_account(key, raw, local_crypto) {
+                return rollback_import(&rollbacks, &created_backups, error);
+            }
+        }
+
+        if let Err(error) = item.store.save_registry(&item.updated_registry) {
+            return rollback_import(&rollbacks, &created_backups, error);
+        }
+
+        for (key, raw) in &item.credentials {
+            match item.store.read_account(key, local_crypto) {
+                Ok(loaded) if loaded == *raw => {}
+                Ok(_) => {
+                    return rollback_import(
+                        &rollbacks,
+                        &created_backups,
+                        anyhow::anyhow!("导入后校验失败：账号 '{}' 内容不一致", key),
                     );
                 }
-            }
-            CompatibilityStatus::Compatible => {
-                let pre_backup = agent_dir.join("backups").join(format!("pre_import_{}", ts));
-                let _ = fs::create_dir_all(&pre_backup);
-                let store = Store::new(agent_dir.clone());
-                if store.registry_path().exists() {
-                    let _ = fs::copy(store.registry_path(), pre_backup.join("registry.json"));
-                }
-                let accounts_dir = store.accounts_dir();
-                if accounts_dir.exists() {
-                    let b_acc = pre_backup.join("accounts");
-                    let _ = fs::create_dir_all(&b_acc);
-                    if let Ok(entries) = fs::read_dir(&accounts_dir) {
-                        for e in entries.flatten() {
-                            let p = e.path();
-                            if p.is_file() {
-                                if let Some(n) = p.file_name() {
-                                    let _ = fs::copy(&p, b_acc.join(n));
-                                }
-                            }
-                        }
-                    }
-                }
-                backup_dirs.push(pre_backup);
-            }
-            CompatibilityStatus::Clean => {}
-        }
-
-        fs::create_dir_all(&agent_dir)?;
-        let mut registry = store.load_registry().unwrap_or_default();
-
-        let mut app_new = 0;
-        let mut app_merged = 0;
-
-        for acc in &app_data.registry.accounts {
-            let is_existing = registry
-                .find_by_key_or_email(&acc.key, &acc.email)
-                .is_some();
-            if is_existing && !opts.overwrite {
-                continue;
-            }
-
-            if let Some(cred_result) = app_data.get_credential(&acc.key) {
-                let raw_bytes = cred_result?;
-                store.write_account(&acc.key, &raw_bytes, &*local_crypto)?;
-                let (is_update, _) = registry.add_or_update(acc.clone());
-                if is_update {
-                    app_merged += 1;
-                } else {
-                    app_new += 1;
+                Err(error) => {
+                    return rollback_import(&rollbacks, &created_backups, error);
                 }
             }
         }
-
-        if registry.active.is_none() {
-            registry.active = app_data.registry.active.clone();
+        if let Err(error) = item.store.load_registry() {
+            return rollback_import(&rollbacks, &created_backups, error);
         }
 
-        store.save_registry(&registry)?;
+        if let Some(backup) = &item.backup {
+            backup_dirs.push(backup.dir.clone());
+            backup_paths.push(backup.file.clone());
+        }
+        if item.clean_required {
+            cleaned_agents.push(item.agent.clone());
+        }
 
-        let app_total = app_new + app_merged;
+        let app_total = item.app_new + item.app_merged;
         if app_total > 0 {
             total_accounts += app_total;
-            total_new += app_new;
-            total_merged += app_merged;
-            imported_agents.push(agent.clone());
-            agent_details.insert(agent.clone(), (app_new, app_merged));
+            total_new += item.app_new;
+            total_merged += item.app_merged;
+            imported_agents.push(item.agent.clone());
+            agent_details.insert(item.agent.clone(), (item.app_new, item.app_merged));
         }
     }
-
-    let backup_paths = backup_dirs.clone();
 
     Ok(ImportReport {
         imported_agents,
@@ -620,10 +1739,63 @@ pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::save_global_config;
     use crate::vault::{Account, Registry};
     use chrono::Utc;
     use tempfile::tempdir;
+
+    #[test]
+    fn options_debug_redacts_passwords() {
+        let export = ExportOptions::new(
+            PathBuf::from("/tmp/synthetic-ags"),
+            PathBuf::from("/tmp/synthetic-ags/out.agx"),
+            "synthetic-export-passphrase",
+            vec!["codex".to_string()],
+        );
+        let import = ImportOptions::new(
+            PathBuf::from("/tmp/synthetic-ags"),
+            PathBuf::from("/tmp/synthetic-ags/in.agx"),
+            "synthetic-import-passphrase",
+        );
+        let export_debug = format!("{export:?}");
+        let import_debug = format!("{import:?}");
+        assert!(export_debug.contains("<REDACTED>"));
+        assert!(import_debug.contains("<REDACTED>"));
+        assert!(!export_debug.contains("synthetic-export-passphrase"));
+        assert!(!import_debug.contains("synthetic-import-passphrase"));
+    }
+
+    #[test]
+    fn rollback_failure_preserves_recovery_backup_for_manual_recovery() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().join("synthetic-agent"));
+        fs::create_dir_all(store.registry_path()).unwrap();
+
+        let backup_dir = store.backups_dir().join("pre_import_synthetic");
+        create_private_dir(&backup_dir).unwrap();
+        let recovery_file = backup_dir.join("recovery.agx");
+        atomic_write(&recovery_file, b"synthetic encrypted recovery bundle").unwrap();
+
+        let rollback = AgentRollback {
+            store: store.clone(),
+            registry: Some(b"synthetic registry".to_vec()),
+            accounts: BTreeMap::new(),
+            backups: BTreeMap::new(),
+        };
+
+        let error = rollback_import(
+            &[rollback],
+            std::slice::from_ref(&backup_dir),
+            anyhow::anyhow!("synthetic import failure"),
+        )
+        .unwrap_err();
+
+        assert!(recovery_file.exists());
+        assert!(backup_dir.exists());
+        let message = error.to_string();
+        assert!(message.contains("回滚未完全成功"));
+        assert!(message.contains("恢复包已保留"));
+        assert!(message.contains(&backup_dir.display().to_string()));
+    }
 
     #[test]
     fn test_pbkdf2_sha256_vectors() {
@@ -780,27 +1952,86 @@ mod tests {
         );
     }
 
+    fn env_provider(key: &str) -> crate::crypto::env::EnvCryptoProvider {
+        crate::crypto::env::EnvCryptoProvider::with_explicit_key(Some(key))
+    }
+
+    fn assert_no_plaintext_in_tree(root: &Path, secrets: &[&[u8]]) {
+        fn assert_file(path: &Path, secrets: &[&[u8]]) {
+            let bytes = fs::read(path).unwrap();
+            for secret in secrets {
+                assert!(
+                    !bytes.windows(secret.len()).any(|window| window == *secret),
+                    "合成明文测试凭据不应写入文件: {}",
+                    path.display()
+                );
+            }
+        }
+        fn visit(dir: &Path, secrets: &[&[u8]]) {
+            if !dir.exists() {
+                return;
+            }
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, secrets);
+                } else if path.is_file() {
+                    assert_file(&path, secrets);
+                }
+            }
+        }
+        if root.is_file() {
+            assert_file(root, secrets);
+        } else {
+            visit(root, secrets);
+        }
+    }
+
+    struct FailingProvider;
+
+    impl CryptoProvider for FailingProvider {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+
+        fn description(&self) -> String {
+            "system [AES-256-GCM: synthetic key configured]".to_string()
+        }
+
+        fn is_encrypted_configured(&self) -> bool {
+            true
+        }
+
+        fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
+            bail!("synthetic OS 凭据库不可用")
+        }
+
+        fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>> {
+            bail!("synthetic OS 凭据库不可用")
+        }
+    }
+
     #[test]
     fn test_export_import_roundtrip() {
         let dir = tempdir().unwrap();
         let src_base_dir = dir.path().join("src_machine");
+        let source_crypto = env_provider("synthetic-source-key-001");
+        let target_crypto = env_provider("synthetic-target-key-002");
 
-        // 1. 准备待导出的源端账号：codex 与 agy 均包含虚拟账号
+        // 1. 源端使用 env 加密写入 codex 与 agy 合成账号。
         let codex_dir = src_base_dir.join("codex");
         let codex_store = Store::new(codex_dir);
-        let plain_crypto = CryptoManager::create_provider(Some("plain"), None);
-
         let codex_key = "codex:user-test";
-        let codex_secret = b"{\"token\":\"my-secret-token-123\"}";
+        let codex_secret = b"{\"token\":\"synthetic-codex-token-001\"}";
         codex_store
-            .write_account(codex_key, codex_secret, &*plain_crypto)
+            .write_account(codex_key, codex_secret, &source_crypto)
             .unwrap();
 
         let mut codex_reg = codex_store.load_registry().unwrap();
         codex_reg.upsert(Account {
             key: codex_key.to_string(),
             alias: Some("myalias".to_string()),
-            email: "test-codex@example.com".to_string(),
+            email: "synthetic-codex@example.com".to_string(),
             plan: Some("pro".to_string()),
             mode: Some("oauth".to_string()),
             added_at: Utc::now(),
@@ -808,20 +2039,17 @@ mod tests {
         });
         codex_store.save_registry(&codex_reg).unwrap();
 
-        // 准备 agy 账号
-        let agy_dir = src_base_dir.join("agy");
-        let agy_store = Store::new(agy_dir);
+        let agy_store = Store::new(src_base_dir.join("agy"));
         let agy_key = "agy:user-test";
-        let agy_secret = b"{\"token\":\"my-agy-secret-456\"}";
+        let agy_secret = b"{\"token\":\"synthetic-agy-token-002\"}";
         agy_store
-            .write_account(agy_key, agy_secret, &*plain_crypto)
+            .write_account(agy_key, agy_secret, &source_crypto)
             .unwrap();
-
         let mut agy_reg = agy_store.load_registry().unwrap();
         agy_reg.upsert(Account {
             key: agy_key.to_string(),
             alias: Some("agyalias".to_string()),
-            email: "test-agy@example.com".to_string(),
+            email: "synthetic-agy@example.com".to_string(),
             plan: None,
             mode: None,
             added_at: Utc::now(),
@@ -829,34 +2057,53 @@ mod tests {
         });
         agy_store.save_registry(&agy_reg).unwrap();
 
-        // 2. 执行 run_export 导出加密归档
+        // 2. 导出文件必须是独立口令加密容器，不能出现明文凭据。
         let export_file = dir.path().join("backup.agx");
-        let export_report = run_export(&ExportOptions {
-            base_dir: src_base_dir.clone(),
-            output_path: export_file.clone(),
-            password: "strong-export-pass-123".to_string(),
-            target_agents: vec!["codex".to_string(), "agy".to_string()],
-        })
+        let export_report = run_export_with_crypto(
+            &ExportOptions {
+                base_dir: src_base_dir.clone(),
+                output_path: export_file.clone(),
+                password: "synthetic-export-pass-123".to_string(),
+                target_agents: vec!["codex".to_string(), "agy".to_string()],
+            },
+            &source_crypto,
+        )
         .unwrap();
 
         assert_eq!(export_report.total_accounts, 2);
         assert_eq!(export_report.exported_agents.len(), 2);
-        assert!(export_file.exists());
-        assert!(export_report.file_size > 0);
+        let exported_bytes = fs::read(&export_file).unwrap();
+        assert!(exported_bytes.starts_with(ARCHIVE_MAGIC));
+        assert_no_plaintext_in_tree(
+            &src_base_dir,
+            &[codex_secret.as_slice(), agy_secret.as_slice()],
+        );
+        assert_no_plaintext_in_tree(
+            &export_file,
+            &[codex_secret.as_slice(), agy_secret.as_slice()],
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&export_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
-        // 3. 在目标目录预先准备一个 codex 已有账号，以便验证预备份快照逻辑
+        // 3. 目标机器使用不同的环境密钥，并已有本地账号。
         let dest_base_dir = dir.path().join("dest_machine");
         let dest_codex_dir = dest_base_dir.join("codex");
         let dest_codex_store = Store::new(dest_codex_dir.clone());
-        let initial_secret = b"{\"token\":\"initial-old-token\"}";
+        let initial_secret = b"{\"token\":\"synthetic-initial-token-003\"}";
         dest_codex_store
-            .write_account("codex:old-user", initial_secret, &*plain_crypto)
+            .write_account("codex:old-user", initial_secret, &target_crypto)
             .unwrap();
         let mut initial_reg = dest_codex_store.load_registry().unwrap();
         initial_reg.upsert(Account {
             key: "codex:old-user".to_string(),
             alias: Some("old".to_string()),
-            email: "old@example.com".to_string(),
+            email: "synthetic-old@example.com".to_string(),
             plan: None,
             mode: None,
             added_at: Utc::now(),
@@ -864,99 +2111,189 @@ mod tests {
         });
         dest_codex_store.save_registry(&initial_reg).unwrap();
 
-        // 4. 验证错误密码导入失败
-        let err = run_import(&ImportOptions {
-            base_dir: dest_base_dir.clone(),
-            input_path: export_file.clone(),
-            password: "wrong-password".to_string(),
-            target_agents: None,
-            clean_incompatible: false,
-            overwrite: true,
-        });
-        assert!(err.is_err());
+        let original_snapshot = dest_codex_store
+            .read_account_ciphertext("codex:old-user")
+            .unwrap();
+        let original_registry = fs::read(dest_codex_store.registry_path()).unwrap();
 
-        // 5. 正确密码导入成功
-        let import_report = run_import(&ImportOptions {
-            base_dir: dest_base_dir.clone(),
-            input_path: export_file.clone(),
-            password: "strong-export-pass-123".to_string(),
-            target_agents: None,
-            clean_incompatible: false,
-            overwrite: true,
-        })
+        // 4. 错误密码失败且不能改动目标或生成备份。
+        let err = run_import_with_crypto(
+            &ImportOptions {
+                base_dir: dest_base_dir.clone(),
+                input_path: export_file.clone(),
+                password: "wrong-synthetic-password".to_string(),
+                target_agents: None,
+                clean_incompatible: false,
+                overwrite: true,
+            },
+            &target_crypto,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains("synthetic"));
+        assert_eq!(
+            fs::read(dest_codex_store.registry_path()).unwrap(),
+            original_registry
+        );
+        assert_eq!(
+            dest_codex_store
+                .read_account_ciphertext("codex:old-user")
+                .unwrap(),
+            original_snapshot
+        );
+        assert!(!dest_codex_dir.join("backups").exists());
+
+        // 5. 正确密码导入，目标引擎重新加密。
+        let import_report = run_import_with_crypto(
+            &ImportOptions {
+                base_dir: dest_base_dir.clone(),
+                input_path: export_file.clone(),
+                password: "synthetic-export-pass-123".to_string(),
+                target_agents: None,
+                clean_incompatible: false,
+                overwrite: true,
+            },
+            &target_crypto,
+        )
         .unwrap();
 
         assert_eq!(import_report.total_accounts, 2);
         assert!(import_report.imported_agents.contains(&"codex".to_string()));
         assert!(import_report.imported_agents.contains(&"agy".to_string()));
 
-        // 6. 验证目标端账号解包与存储正确性
-        let dest_crypto = CryptoManager::create_provider(None, None);
-        let loaded_codex = dest_codex_store
-            .read_account(codex_key, &*dest_crypto)
-            .unwrap();
-        assert_eq!(loaded_codex, codex_secret);
-
+        assert_eq!(
+            dest_codex_store
+                .read_account(codex_key, &target_crypto)
+                .unwrap(),
+            codex_secret
+        );
         let dest_agy_store = Store::new(dest_base_dir.join("agy"));
-        let loaded_agy = dest_agy_store.read_account(agy_key, &*dest_crypto).unwrap();
-        assert_eq!(loaded_agy, agy_secret);
+        assert_eq!(
+            dest_agy_store
+                .read_account(agy_key, &target_crypto)
+                .unwrap(),
+            agy_secret
+        );
+        assert_eq!(
+            dest_codex_store
+                .read_account("codex:old-user", &target_crypto)
+                .unwrap(),
+            initial_secret
+        );
 
-        // 验证 codex 原有账号依然存在（被合并入注册表）
-        let loaded_old = dest_codex_store
-            .read_account("codex:old-user", &*dest_crypto)
-            .unwrap();
-        assert_eq!(loaded_old, initial_secret);
+        // 新写入的导入账号必须使用目标加密帧，而非旧 key 或明文。
+        let imported_ciphertext = dest_codex_store.read_account_ciphertext(codex_key).unwrap();
+        assert_eq!(
+            classify_snapshot(&imported_ciphertext),
+            SnapshotFrame::AesV1
+        );
+        assert_eq!(snapshot_aes_scheme(&imported_ciphertext), Some(2));
 
-        // 7. 验证预导入快照 backups/pre_import_* 成功生成
+        // 6. 预导入快照是独立口令加密的便携归档，目录内不得出现明文 registry 或凭据。
         let backups_dir = dest_codex_dir.join("backups");
-        assert!(backups_dir.exists());
         let pre_import_entries: Vec<_> = fs::read_dir(&backups_dir)
             .unwrap()
             .flatten()
-            .filter(|e| {
-                e.file_name()
+            .filter(|entry| {
+                entry
+                    .file_name()
                     .to_str()
-                    .map(|n| n.starts_with("pre_import_"))
+                    .map(|name| name.starts_with("pre_import_"))
                     .unwrap_or(false)
             })
             .collect();
-        assert!(
-            !pre_import_entries.is_empty(),
-            "Expected pre_import_* snapshot directory to exist"
-        );
-
+        assert_eq!(pre_import_entries.len(), 1);
         let pre_import_dir = pre_import_entries[0].path();
-        assert!(pre_import_dir.join("registry.json").exists());
-        let backed_reg_content = fs::read_to_string(pre_import_dir.join("registry.json")).unwrap();
-        assert!(backed_reg_content.contains("old@example.com"));
+        assert!(!pre_import_dir.join("registry.json").exists());
+        let recovery_file = pre_import_dir.join("recovery.agx");
+        assert!(recovery_file.exists());
+        assert_no_plaintext_in_tree(
+            &pre_import_dir,
+            &[initial_secret.as_slice(), codex_secret.as_slice()],
+        );
+        let backup_archive = decrypt_archive(
+            &fs::read(&recovery_file).unwrap(),
+            "synthetic-export-pass-123",
+        )
+        .unwrap();
+        let backup_app = backup_archive.apps.get("codex").unwrap();
+        assert_eq!(
+            backup_app.registry.accounts[0].email,
+            "synthetic-old@example.com"
+        );
+        assert_eq!(
+            backup_app
+                .get_credential("codex:old-user")
+                .unwrap()
+                .unwrap(),
+            initial_secret
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&recovery_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&pre_import_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        // 7. 预导入归档可在另一台机器、另一把本机密钥下恢复旧账号，证明不依赖本机钥匙串。
+        let restore_base_dir = dir.path().join("restore_machine");
+        let restore_crypto = env_provider("synthetic-restore-key-003");
+        let restore_report = run_import_with_crypto(
+            &ImportOptions {
+                base_dir: restore_base_dir.clone(),
+                input_path: recovery_file,
+                password: "synthetic-export-pass-123".to_string(),
+                target_agents: Some(vec!["codex".to_string()]),
+                clean_incompatible: false,
+                overwrite: true,
+            },
+            &restore_crypto,
+        )
+        .unwrap();
+        assert_eq!(restore_report.total_accounts, 1);
+        let restored_store = Store::new(restore_base_dir.join("codex"));
+        assert_eq!(
+            restored_store
+                .read_account("codex:old-user", &restore_crypto)
+                .unwrap(),
+            initial_secret
+        );
     }
 
     #[test]
     fn test_import_incompatible_data_clean() {
         let dir = tempdir().unwrap();
         let base_dir = dir.path().to_path_buf();
+        let source_crypto = env_provider("synthetic-source-key-clean");
+        let target_crypto = env_provider("synthetic-target-key-clean");
 
-        // 构造一个目标目录下损坏的 registry.json
+        // 构造一个目标目录下损坏的 registry.json。
         let codex_dir = base_dir.join("codex");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::write(codex_dir.join("registry.json"), b"corrupted-invalid-json").unwrap();
 
-        let plain_crypto = CryptoManager::create_provider(Some("plain"), None);
-        let compat = check_agent_compatibility(&codex_dir, &*plain_crypto);
-        assert!(matches!(compat, CompatibilityStatus::Incompatible(_)));
+        assert!(matches!(
+            check_agent_compatibility(&codex_dir, &target_crypto),
+            CompatibilityStatus::Incompatible(_)
+        ));
 
-        // 导出一个合法的数据包
+        // 导出合法的合成数据包。
         let src_dir = dir.path().join("src_machine");
-        let src_codex = src_dir.join("codex");
-        let src_store = Store::new(src_codex);
+        let src_store = Store::new(src_dir.join("codex"));
+        let synthetic_secret = b"{\"token\":\"synthetic-clean-import-token\"}";
         src_store
-            .write_account("codex:acc", b"data", &*plain_crypto)
+            .write_account("codex:acc", synthetic_secret, &source_crypto)
             .unwrap();
         let mut reg = src_store.load_registry().unwrap();
         reg.upsert(Account {
             key: "codex:acc".to_string(),
             alias: None,
-            email: "clean@example.com".to_string(),
+            email: "synthetic-clean@example.com".to_string(),
             plan: None,
             mode: None,
             added_at: Utc::now(),
@@ -965,74 +2302,106 @@ mod tests {
         src_store.save_registry(&reg).unwrap();
 
         let export_file = dir.path().join("data.agx");
-        run_export(&ExportOptions {
-            base_dir: src_dir,
-            output_path: export_file.clone(),
-            password: "pwd".to_string(),
-            target_agents: vec!["codex".to_string()],
-        })
+        run_export_with_crypto(
+            &ExportOptions {
+                base_dir: src_dir,
+                output_path: export_file.clone(),
+                password: "synthetic-clean-pass".to_string(),
+                target_agents: vec!["codex".to_string()],
+            },
+            &source_crypto,
+        )
         .unwrap();
 
-        // 不开启 clean_incompatible 导入报错
-        let err = run_import(&ImportOptions {
+        let opts = ImportOptions {
             base_dir: base_dir.clone(),
             input_path: export_file.clone(),
-            password: "pwd".to_string(),
+            password: "synthetic-clean-pass".to_string(),
             target_agents: None,
             clean_incompatible: false,
             overwrite: true,
-        });
-        assert!(err.is_err());
+        };
+        let err = run_import_with_crypto(&opts, &target_crypto).unwrap_err();
+        assert!(!err.to_string().contains("synthetic"));
+        assert_eq!(
+            fs::read(codex_dir.join("registry.json")).unwrap(),
+            b"corrupted-invalid-json"
+        );
+        assert!(!codex_dir.join("backups").exists());
 
-        // 开启 clean_incompatible 成功清理备份并导入
-        let report = run_import(&ImportOptions {
-            base_dir: base_dir.clone(),
-            input_path: export_file.clone(),
-            password: "pwd".to_string(),
-            target_agents: None,
-            clean_incompatible: true,
-            overwrite: true,
-        })
+        let report = run_import_with_crypto(
+            &ImportOptions {
+                clean_incompatible: true,
+                ..opts
+            },
+            &target_crypto,
+        )
         .unwrap();
 
         assert_eq!(report.total_accounts, 1);
         assert_eq!(report.cleaned_agents, vec!["codex"]);
-        assert!(!report.backup_dirs.is_empty());
+        assert_eq!(report.backup_dirs.len(), 1);
+        assert_eq!(report.backup_paths.len(), 1);
 
-        // 验证旧文件已备份在 backup_dirs 中
-        let backup_reg = report.backup_dirs[0].join("registry.json");
-        assert!(backup_reg.exists());
-        assert_eq!(
-            fs::read_to_string(backup_reg).unwrap(),
-            "corrupted-invalid-json"
+        // 不兼容旧数据只以独立口令加密恢复包保存，不残留明文 registry 或凭据。
+        let backup_dir = &report.backup_dirs[0];
+        assert!(!backup_dir.join("registry.json").exists());
+        let recovery_file = backup_dir.join("recovery.agsrec");
+        assert!(recovery_file.exists());
+        assert_no_plaintext_in_tree(
+            backup_dir,
+            &[
+                b"corrupted-invalid-json".as_slice(),
+                synthetic_secret.as_slice(),
+            ],
         );
+        let recovery =
+            decrypt_recovery_bundle(&fs::read(&recovery_file).unwrap(), "synthetic-clean-pass")
+                .unwrap();
+        assert_eq!(
+            recovery.get_file("registry.json").unwrap().unwrap(),
+            b"corrupted-invalid-json"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&recovery_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
-        // 验证新数据导入成功
         let store = Store::new(codex_dir);
         let new_reg = store.load_registry().unwrap();
-        assert_eq!(new_reg.accounts[0].email, "clean@example.com");
+        assert_eq!(new_reg.accounts[0].email, "synthetic-clean@example.com");
+        assert_eq!(
+            store.read_account("codex:acc", &target_crypto).unwrap(),
+            synthetic_secret
+        );
     }
 
     #[test]
     fn test_import_incompatible_different_key_with_clean() {
         let dir = tempdir().unwrap();
         let base_dir = dir.path().to_path_buf();
+        let old_crypto = env_provider("synthetic-old-key-111");
+        let target_crypto = env_provider("synthetic-new-key-222");
+        let source_crypto = env_provider("synthetic-source-export-key");
 
-        // 1. 在目标 codex 目录下用 "old-key-111" 加密写入一个账号
+        // 1. 目标端已有使用旧密钥加密的账号。
         let codex_dir = base_dir.join("codex");
         let store = Store::new(codex_dir.clone());
-        let old_crypto = CryptoManager::create_provider(Some("env"), Some("old-key-111"));
         let old_key = "codex:old-acc";
-        let old_secret = b"{\"token\":\"old-encrypted-secret\"}";
+        let old_secret = b"{\"token\":\"synthetic-old-encrypted-secret\"}";
         store
-            .write_account(old_key, old_secret, &*old_crypto)
+            .write_account(old_key, old_secret, &old_crypto)
             .unwrap();
-
+        let old_snapshot_bytes = store.read_account_ciphertext(old_key).unwrap();
         let mut reg = store.load_registry().unwrap();
         reg.upsert(Account {
             key: old_key.to_string(),
             alias: Some("oldalias".to_string()),
-            email: "old-diff-key@example.com".to_string(),
+            email: "synthetic-old-diff@example.com".to_string(),
             plan: None,
             mode: None,
             added_at: Utc::now(),
@@ -1040,12 +2409,7 @@ mod tests {
         });
         store.save_registry(&reg).unwrap();
 
-        // 配置目标机器当前使用 "new-key-222"
-        let current_target_crypto =
-            CryptoManager::create_provider(Some("env"), Some("new-key-222"));
-
-        // 验证由于密钥不同，解密失败，被判定为 Incompatible
-        let compat = check_agent_compatibility(&codex_dir, &*current_target_crypto);
+        let compat = check_agent_compatibility(&codex_dir, &target_crypto);
         match compat {
             CompatibilityStatus::Incompatible(reason) => {
                 assert!(
@@ -1054,27 +2418,22 @@ mod tests {
                     reason
                 );
             }
-            other => panic!(
-                "Expected Incompatible status due to key mismatch, got {:?}",
-                other
-            ),
+            other => panic!("Expected Incompatible, got {:?}", other),
         }
 
-        // 2. 准备源机器导出包
+        // 2. 准备源机器导出包。
         let src_dir = dir.path().join("src_machine");
-        let src_codex = src_dir.join("codex");
-        let src_store = Store::new(src_codex);
-        let src_plain_crypto = CryptoManager::create_provider(Some("plain"), None);
+        let src_store = Store::new(src_dir.join("codex"));
         let new_key = "codex:imported-acc";
-        let new_secret = b"{\"token\":\"new-imported-secret\"}";
+        let new_secret = b"{\"token\":\"synthetic-new-imported-secret\"}";
         src_store
-            .write_account(new_key, new_secret, &*src_plain_crypto)
+            .write_account(new_key, new_secret, &source_crypto)
             .unwrap();
         let mut src_reg = src_store.load_registry().unwrap();
         src_reg.upsert(Account {
             key: new_key.to_string(),
             alias: Some("newalias".to_string()),
-            email: "new-imported@example.com".to_string(),
+            email: "synthetic-new-imported@example.com".to_string(),
             plan: None,
             mode: None,
             added_at: Utc::now(),
@@ -1083,77 +2442,325 @@ mod tests {
         src_store.save_registry(&src_reg).unwrap();
 
         let export_file = dir.path().join("package.agx");
-        run_export(&ExportOptions {
-            base_dir: src_dir,
-            output_path: export_file.clone(),
-            password: "export-password-999".to_string(),
-            target_agents: vec!["codex".to_string()],
-        })
+        run_export_with_crypto(
+            &ExportOptions {
+                base_dir: src_dir,
+                output_path: export_file.clone(),
+                password: "synthetic-export-password-999".to_string(),
+                target_agents: vec!["codex".to_string()],
+            },
+            &source_crypto,
+        )
         .unwrap();
 
-        // 3. 在目标环境上更新 global config 为 env 引擎
-        let mut cfg = load_global_config(&base_dir).unwrap();
-        cfg.crypto_provider = Some("env".to_string());
-        save_global_config(&base_dir, &cfg).unwrap();
-
-        // 临时设置当前环境变量 AGS_KEY 为 new-key-222
-        struct EnvGuard;
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    std::env::remove_var("AGS_KEY");
-                }
-            }
-        }
-        let _guard = EnvGuard;
-        unsafe {
-            std::env::set_var("AGS_KEY", "new-key-222");
-        }
-
-        // 不开启 clean_incompatible 导入必定失败
-        let err = run_import(&ImportOptions {
+        let base_opts = ImportOptions {
             base_dir: base_dir.clone(),
             input_path: export_file.clone(),
-            password: "export-password-999".to_string(),
+            password: "synthetic-export-password-999".to_string(),
             target_agents: None,
             clean_incompatible: false,
             overwrite: true,
-        });
-        assert!(
-            err.is_err(),
-            "Expected error when clean_incompatible is false"
+        };
+        assert!(run_import_with_crypto(&base_opts, &target_crypto).is_err());
+        assert_eq!(
+            store.read_account_ciphertext(old_key).unwrap(),
+            old_snapshot_bytes
         );
 
-        // 开启 clean_incompatible 成功清理旧数据并备份，然后完成导入
-        let report = run_import(&ImportOptions {
-            base_dir: base_dir.clone(),
-            input_path: export_file.clone(),
-            password: "export-password-999".to_string(),
-            target_agents: None,
-            clean_incompatible: true,
-            overwrite: true,
-        })
+        let report = run_import_with_crypto(
+            &ImportOptions {
+                clean_incompatible: true,
+                ..base_opts
+            },
+            &target_crypto,
+        )
         .unwrap();
 
         assert_eq!(report.total_accounts, 1);
         assert_eq!(report.cleaned_agents, vec!["codex"]);
         assert_eq!(report.backup_dirs.len(), 1);
 
-        // 验证备份目录存在，且备份了旧的 accounts 快照和 registry
+        // 旧密文按原始字节保存在独立口令恢复包中，backup 目录本身不出现明文。
         let backup_dir = &report.backup_dirs[0];
-        assert!(backup_dir.join("registry.json").exists());
-        let backed_reg_str = fs::read_to_string(backup_dir.join("registry.json")).unwrap();
-        assert!(backed_reg_str.contains("old-diff-key@example.com"));
+        assert!(!backup_dir.join("registry.json").exists());
+        let recovery_file = backup_dir.join("recovery.agsrec");
+        let recovery = decrypt_recovery_bundle(
+            &fs::read(&recovery_file).unwrap(),
+            "synthetic-export-password-999",
+        )
+        .unwrap();
+        let backed_registry =
+            String::from_utf8(recovery.get_file("registry.json").unwrap().unwrap()).unwrap();
+        assert!(backed_registry.contains("synthetic-old-diff@example.com"));
+        let backed_snapshots: Vec<_> = recovery
+            .files
+            .keys()
+            .filter(|path| path.starts_with("accounts/"))
+            .collect();
+        assert_eq!(backed_snapshots.len(), 1);
+        assert_eq!(
+            recovery.get_file(backed_snapshots[0]).unwrap().unwrap(),
+            old_snapshot_bytes
+        );
+        assert_no_plaintext_in_tree(backup_dir, &[old_secret.as_slice(), new_secret.as_slice()]);
 
-        // 验证新账号成功导入并可用当前 new-key-222 解密
-        let loaded = store
-            .read_account(new_key, &*current_target_crypto)
-            .unwrap();
+        assert!(!store.has_account(old_key));
+        let loaded = store.read_account(new_key, &target_crypto).unwrap();
         assert_eq!(loaded, new_secret);
-
         let final_reg = store.load_registry().unwrap();
         assert_eq!(final_reg.accounts.len(), 1);
-        assert_eq!(final_reg.accounts[0].email, "new-imported@example.com");
+        assert_eq!(
+            final_reg.accounts[0].email,
+            "synthetic-new-imported@example.com"
+        );
+    }
+
+    #[test]
+    fn test_import_rejects_insecure_or_unavailable_target_without_changes() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path().join("dest_machine");
+        let source_crypto = env_provider("synthetic-source-key-fail");
+        let target_crypto = env_provider("synthetic-target-key-fail");
+
+        let src_dir = dir.path().join("src_machine");
+        let src_store = Store::new(src_dir.join("codex"));
+        let secret = b"{\"token\":\"synthetic-failing-target-secret\"}";
+        src_store
+            .write_account("codex:acc", secret, &source_crypto)
+            .unwrap();
+        let mut reg = src_store.load_registry().unwrap();
+        reg.upsert(Account {
+            key: "codex:acc".to_string(),
+            alias: None,
+            email: "synthetic-fail@example.com".to_string(),
+            plan: None,
+            mode: None,
+            added_at: Utc::now(),
+            updated_at: None,
+        });
+        src_store.save_registry(&reg).unwrap();
+        let export_file = dir.path().join("fail.agx");
+        run_export_with_crypto(
+            &ExportOptions {
+                base_dir: src_dir,
+                output_path: export_file.clone(),
+                password: "synthetic-fail-pass".to_string(),
+                target_agents: vec!["codex".to_string()],
+            },
+            &source_crypto,
+        )
+        .unwrap();
+
+        // 目标已有本地账号，验证失败时字节级不变且不创建 backups/。
+        let dest_store = Store::new(base_dir.join("codex"));
+        let existing_secret = b"{\"token\":\"synthetic-existing-secret\"}";
+        dest_store
+            .write_account("codex:existing", existing_secret, &target_crypto)
+            .unwrap();
+        let mut existing_reg = dest_store.load_registry().unwrap();
+        existing_reg.upsert(Account {
+            key: "codex:existing".to_string(),
+            alias: None,
+            email: "synthetic-existing@example.com".to_string(),
+            plan: None,
+            mode: None,
+            added_at: Utc::now(),
+            updated_at: None,
+        });
+        dest_store.save_registry(&existing_reg).unwrap();
+        let before_registry = fs::read(dest_store.registry_path()).unwrap();
+        let before_snapshot = dest_store
+            .read_account_ciphertext("codex:existing")
+            .unwrap();
+
+        let opts = ImportOptions {
+            base_dir: base_dir.clone(),
+            input_path: export_file.clone(),
+            password: "synthetic-fail-pass".to_string(),
+            target_agents: None,
+            clean_incompatible: false,
+            overwrite: true,
+        };
+
+        let err = run_import_with_crypto(&opts, &FailingProvider).unwrap_err();
+        assert!(err.to_string().contains("凭据库") || err.to_string().contains("加密"));
+        assert!(!err.to_string().contains("synthetic"));
+        assert_eq!(
+            fs::read(dest_store.registry_path()).unwrap(),
+            before_registry
+        );
+        assert_eq!(
+            dest_store
+                .read_account_ciphertext("codex:existing")
+                .unwrap(),
+            before_snapshot
+        );
+        assert!(!base_dir.join("codex/backups").exists());
+
+        let plain = CryptoManager::create_provider(Some("plain"), None);
+        let err = run_import_with_crypto(&opts, &*plain).unwrap_err();
+        assert!(err.to_string().contains("AES-256-GCM"));
+        assert_eq!(
+            fs::read(dest_store.registry_path()).unwrap(),
+            before_registry
+        );
+        assert_eq!(
+            dest_store
+                .read_account_ciphertext("codex:existing")
+                .unwrap(),
+            before_snapshot
+        );
+        assert!(!base_dir.join("codex/backups").exists());
+    }
+
+    #[test]
+    fn test_recovery_bundle_roundtrip_and_tamper() {
+        let mut bundle = RecoveryBundle::new("codex");
+        bundle.insert_file("registry.json", b"synthetic-registry");
+        bundle.insert_file("accounts/synthetic.json", b"synthetic-ciphertext");
+
+        let encrypted = encrypt_recovery_bundle(&bundle, "synthetic-recovery-pass").unwrap();
+        assert!(encrypted.starts_with(RECOVERY_MAGIC));
+        let decrypted = decrypt_recovery_bundle(&encrypted, "synthetic-recovery-pass").unwrap();
+        assert_eq!(decrypted, bundle);
+
+        assert!(decrypt_recovery_bundle(&encrypted, "wrong-pass").is_err());
+        let mut tampered = encrypted;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(decrypt_recovery_bundle(&tampered, "synthetic-recovery-pass").is_err());
+    }
+
+    #[test]
+    fn test_restore_recovery_bundle_migrates_snapshots_and_rejects_unsafe_target() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path().join("target_machine");
+        let target_crypto = env_provider("synthetic-recovery-target-key");
+
+        let old_crypto = env_provider("synthetic-recovery-old-key");
+        let secret = b"{\"token\":\"synthetic-recovery-secret\"}";
+
+        let mut bundle = RecoveryBundle::new("codex");
+        let snapshot_id = "0123456789abcdef01234567";
+        bundle.insert_file(format!("accounts/{}.json", snapshot_id), secret);
+        let mut registry = Registry::default();
+        registry.accounts.push(crate::vault::Account {
+            key: "codex:synthetic".to_string(),
+            alias: Some("synthetic".to_string()),
+            email: "synthetic@example.invalid".to_string(),
+            plan: None,
+            mode: None,
+            added_at: Utc::now(),
+            updated_at: None,
+        });
+        registry.active = Some("codex:synthetic".to_string());
+        let snapshot_id = recovery_file_id_for_key("codex:synthetic");
+        bundle.files.clear();
+        bundle.insert_file(format!("accounts/{}.json", snapshot_id), secret);
+        bundle.insert_file("registry.json", &serde_json::to_vec(&registry).unwrap());
+        let recovery_file = dir.path().join("recovery.agsrec");
+        atomic_write(
+            &recovery_file,
+            &encrypt_recovery_bundle(&bundle, "synthetic-recovery-pass").unwrap(),
+        )
+        .unwrap();
+
+        let target_store = Store::new(base_dir.join("codex"));
+        // 先用非法路径验证：必须在创建目标目录和备份之前失败。
+        let mut invalid_bundle = RecoveryBundle::new("codex");
+        invalid_bundle.insert_file("accounts/not-a-snapshot.json", secret);
+        let invalid_file = dir.path().join("invalid-recovery.agsrec");
+        atomic_write(
+            &invalid_file,
+            &encrypt_recovery_bundle(&invalid_bundle, "synthetic-recovery-pass").unwrap(),
+        )
+        .unwrap();
+        assert!(restore_recovery_bundle_with_crypto(
+            &base_dir,
+            &invalid_file,
+            "synthetic-recovery-pass",
+            &target_crypto
+        )
+        .is_err());
+        assert!(!base_dir.join("codex").exists());
+
+        let invalid_target = crate::crypto::plain::PlaintextCryptoProvider;
+        let err = restore_recovery_bundle_with_crypto(
+            &base_dir,
+            &recovery_file,
+            "synthetic-recovery-pass",
+            &invalid_target,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("AES-256-GCM"));
+        assert!(!target_store.accounts_dir().exists());
+
+        let report = restore_recovery_bundle_with_crypto(
+            &base_dir,
+            &recovery_file,
+            "synthetic-recovery-pass",
+            &target_crypto,
+        )
+        .unwrap();
+        assert_eq!(report.restored_files, 1);
+        let snapshot_id = recovery_file_id_for_key("codex:synthetic");
+        let restored_path = target_store
+            .accounts_dir()
+            .join(format!("{}.json", snapshot_id));
+        let restored = fs::read(&restored_path).unwrap();
+        assert_eq!(classify_snapshot(&restored), SnapshotFrame::AesV1);
+        assert_eq!(target_crypto.decrypt(&restored).unwrap(), secret);
+
+        // 旧机器密钥产生的 AGSV1 快照没有原密钥时不能猜测或降级明文，
+        // 应明确拒绝且不覆盖目标。
+        let encrypted_old = old_crypto.encrypt(secret).unwrap();
+        let mut keyed_bundle = RecoveryBundle::new("codex");
+        keyed_bundle.insert_file("registry.json", &serde_json::to_vec(&registry).unwrap());
+        keyed_bundle.insert_file(
+            format!(
+                "accounts/{}.json",
+                recovery_file_id_for_key("codex:synthetic")
+            ),
+            &encrypted_old,
+        );
+        let keyed_file = dir.path().join("keyed-recovery.agsrec");
+        atomic_write(
+            &keyed_file,
+            &encrypt_recovery_bundle(&keyed_bundle, "synthetic-recovery-pass").unwrap(),
+        )
+        .unwrap();
+        let before = fs::read(&restored_path).unwrap();
+        let error = restore_recovery_bundle_with_crypto(
+            &base_dir,
+            &keyed_file,
+            "synthetic-recovery-pass",
+            &target_crypto,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("无法使用当前密钥解密")
+                || format!("{error:#}").contains("无法解密恢复包中的快照")
+        );
+        assert_eq!(
+            fs::read(target_store.accounts_dir().join(format!(
+                "{}.json",
+                recovery_file_id_for_key("codex:synthetic")
+            )))
+            .unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn test_recovery_bundle_rejects_path_traversal_and_wrong_password() {
+        let mut bundle = RecoveryBundle::new("codex");
+        bundle.insert_file("../outside.json", b"synthetic");
+        assert!(bundle.validate().is_err());
+
+        let mut bundle = RecoveryBundle::new("codex");
+        bundle.insert_file("accounts/0123456789abcdef01234567.json", b"synthetic");
+        let encrypted = encrypt_recovery_bundle(&bundle, "synthetic-pass").unwrap();
+        assert!(decrypt_recovery_bundle(&encrypted, "wrong-synthetic-pass").is_err());
     }
 
     #[test]
@@ -1240,6 +2847,20 @@ mod tests {
         let wrong_crypto = CryptoManager::create_provider(Some("env"), Some("wrong-key-xyz"));
         assert!(matches!(
             check_agent_compatibility(&valid_dir, &*wrong_crypto),
+            CompatibilityStatus::Incompatible(_)
+        ));
+
+        // 8. registry 未登记但 accounts 目录遗留孤立快照 -> Incompatible
+        let orphan_with_registry = base_dir.join("orphan_with_registry");
+        let store_orphan = Store::new(orphan_with_registry.clone());
+        store_orphan.save_registry(&Registry::default()).unwrap();
+        atomic_write(
+            &store_orphan.snapshot_path("orphan:legacy"),
+            b"AGSPLAINsynthetic-orphan",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_agent_compatibility(&orphan_with_registry, &*env_crypto),
             CompatibilityStatus::Incompatible(_)
         ));
     }

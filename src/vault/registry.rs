@@ -41,15 +41,41 @@ impl Default for Registry {
     }
 }
 
+/// `codex:<workspace-account-id>:<chatgpt-user-id>` 形式的 workspace 感知 key。
+fn is_scoped_codex_key(key: &str) -> bool {
+    key.strip_prefix("codex:").is_some_and(|rest| {
+        rest.split(':').count() == 2 && rest.split(':').all(|part| !part.is_empty())
+    })
+}
+
 impl Registry {
     pub fn index_of(&self, key: &str) -> Option<usize> {
         self.accounts.iter().position(|a| a.key == key)
     }
 
-    /// Find an account by exact key or case-insensitive email match
+    /// Find an account by exact key or case-insensitive email match.
+    ///
+    /// Workspace 感知的 Codex key 之间禁止仅凭 email 合并，避免同一 ChatGPT
+    /// 用户的个人账号与 Team/Workspace 账号互相覆盖。旧的、无 workspace 的
+    /// key 仍允许在重新添加同一账号时按 email 升级为新 key。
     pub fn find_by_key_or_email(&self, key: &str, email: &str) -> Option<usize> {
-        self.accounts.iter().position(|a| {
-            a.key == key || (!email.is_empty() && a.email.eq_ignore_ascii_case(email))
+        if let Some(idx) = self.index_of(key) {
+            return Some(idx);
+        }
+        if email.is_empty() {
+            return None;
+        }
+        let new_scoped = is_scoped_codex_key(key);
+        self.accounts.iter().position(|account| {
+            if !account.email.eq_ignore_ascii_case(email) {
+                return false;
+            }
+            let old_scoped = is_scoped_codex_key(&account.key);
+            match (old_scoped, new_scoped) {
+                (true, true) => false,
+                (true, false) => false,
+                (false, _) => true,
+            }
         })
     }
 

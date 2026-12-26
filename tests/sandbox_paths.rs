@@ -223,7 +223,13 @@ fn test_sandbox_file_read_write() {
     let agy_token = agy_home.join("antigravity-oauth-token");
     fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
     fs::write(&agy_token, b"{\"fake_agy\":true}").unwrap();
+    assert_eq!(fs::read(&agy_token).unwrap(), b"{\"fake_agy\":true}");
 
+    // 不要让测试在缺少环境值时回退到开发机的系统钥匙串；这里显式提供
+    // 合成数据，确保测试只验证 sandbox 路径与隔离行为。
+    unsafe {
+        env::set_var("AGY_KEYRING_DATA", "{\"synthetic_agy_keyring\":true}");
+    }
     let read_agy = AgyAgent::read_credentials_raw().unwrap();
-    assert_eq!(read_agy, b"{\"fake_agy\":true}");
+    assert_eq!(read_agy, b"{\"synthetic_agy_keyring\":true}");
 }
