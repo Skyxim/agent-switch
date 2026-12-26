@@ -6,6 +6,26 @@ use serde::{Deserialize, Serialize};
 // Codex DTOs
 // ---------------------------------------------------------------------------
 
+/// Codex ChatGPT workspace/account claims under `https://api.openai.com/auth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CodexAuthClaims {
+    #[serde(default)]
+    pub chatgpt_account_id: Option<String>,
+    #[serde(default)]
+    pub chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub chatgpt_plan_type: Option<String>,
+}
+
+/// Codex profile claims under `https://api.openai.com/profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CodexProfileClaims {
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
 /// Strongly-typed JWT Claims for Codex id_token / access_token payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CodexJwtClaims {
@@ -23,6 +43,10 @@ pub struct CodexJwtClaims {
     pub exp: Option<i64>,
     #[serde(default)]
     pub iat: Option<i64>,
+    #[serde(default, rename = "https://api.openai.com/auth")]
+    pub auth: Option<CodexAuthClaims>,
+    #[serde(default, rename = "https://api.openai.com/profile")]
+    pub profile: Option<CodexProfileClaims>,
 }
 
 impl CodexJwtClaims {

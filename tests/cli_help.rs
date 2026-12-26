@@ -1,0 +1,65 @@
+use std::process::Command;
+
+fn binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ags"));
+    command.env_clear();
+    command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    command
+}
+
+#[test]
+fn codex_run_help_documents_isolated_use_and_passthrough() {
+    let output = binary()
+        .args(["codex", "run", "--help"])
+        .output()
+        .expect("ags should start");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Use a saved Codex account"));
+    assert!(stdout.contains("[CODEX_ARGS]"));
+    assert!(
+        stdout.contains("alias: use") || stdout.contains("aliases: use") || stdout.contains("use")
+    );
+    assert!(stdout.contains("passed through unchanged"));
+}
+
+#[test]
+fn crypto_migrate_help_requires_explicit_preview_or_apply() {
+    let output = binary()
+        .args(["crypto", "migrate", "--help"])
+        .output()
+        .expect("ags should start");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--preview"));
+    assert!(stdout.contains("--yes"));
+}
+
+#[test]
+fn crypto_migrate_without_mode_is_rejected_during_parsing() {
+    let output = binary()
+        .args(["crypto", "migrate"])
+        .output()
+        .expect("ags should start");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--preview") || stderr.contains("--yes"));
+}
+
+#[test]
+fn codex_help_distinguishes_global_switch_from_isolated_run() {
+    let output = binary()
+        .args(["codex", "--help"])
+        .output()
+        .expect("ags should start");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("run"));
+    assert!(stdout.contains("use"));
+    assert!(stdout.contains("Switch the active Codex account"));
+    assert!(stdout.contains("isolated session"));
+}

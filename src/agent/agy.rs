@@ -611,13 +611,9 @@ impl AgyAgent {
         let idx = reg.find(query)?;
         let target_account = reg.accounts[idx].clone();
 
-        // 1. Back up current credentials if available
-        if let Ok(current_data) = Self::read_credentials_raw() {
-            let backup_label = reg.active.as_deref().unwrap_or("current_agy");
-            let _ = store.backup_file(&current_data, backup_label);
-        }
-
-        // 2. Read and decrypt target snapshot
+        // 不再把当前凭据明文复制到 backups/；需要备份时使用 `ags export`
+        // 生成独立口令加密的便携归档。
+        // 1. Read and decrypt target snapshot
         let target_data = store.read_account(&target_account.key, crypto)?;
 
         // 3. Write target credentials to Keyring and storage
@@ -825,7 +821,7 @@ impl AgentApp for AgyAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::plain::PlaintextCryptoProvider;
+    use crate::crypto::env::EnvCryptoProvider;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -855,7 +851,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-agy-test-key"));
 
         store.write_account(&key, &raw, &crypto).unwrap();
         let mut reg = store.load_registry().unwrap();
@@ -905,9 +901,11 @@ mod tests {
 
     #[test]
     fn test_agy_add_deduplication() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::new();
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-agy-test-key"));
         let agent = AgyAgent::new();
 
         let fake_jwt_payload = r#"{"sub":"dedup_user_1","email":"dedup@example.com"}"#;
@@ -928,7 +926,9 @@ mod tests {
 
         let raw_json = serde_json::to_string(&creds).unwrap();
         let encoded = BASE64_STANDARD.encode(raw_json.as_bytes());
-        std::env::set_var("AGY_KEYRING_DATA", &encoded);
+        unsafe {
+            std::env::set_var("AGY_KEYRING_DATA", &encoded);
+        }
 
         // 1. Initial add
         let (acc1, is_update1) = agent.add(Some("first-alias"), &store, &crypto).unwrap();
@@ -950,9 +950,6 @@ mod tests {
         assert_eq!(reg2.accounts.len(), 1);
         assert_eq!(reg2.accounts[0].alias.as_deref(), Some("second-alias"));
         assert!(reg2.accounts[0].updated_at.is_some());
-
-        // Clean up env
-        std::env::remove_var("AGY_KEYRING_DATA");
     }
 
     use crate::util::TEST_ENV_LOCK as ENV_LOCK;
@@ -961,6 +958,7 @@ mod tests {
         saved_antigravity_home: Option<String>,
         saved_agy_home: Option<String>,
         saved_home: Option<String>,
+        saved_agy_keyring_data: Option<String>,
     }
 
     impl EnvGuard {
@@ -969,6 +967,7 @@ mod tests {
                 saved_antigravity_home: env::var("ANTIGRAVITY_HOME").ok(),
                 saved_agy_home: env::var("AGY_HOME").ok(),
                 saved_home: env::var("HOME").ok(),
+                saved_agy_keyring_data: env::var("AGY_KEYRING_DATA").ok(),
             }
         }
     }
@@ -986,6 +985,10 @@ mod tests {
             match &self.saved_home {
                 Some(val) => unsafe { env::set_var("HOME", val) },
                 None => unsafe { env::remove_var("HOME") },
+            }
+            match &self.saved_agy_keyring_data {
+                Some(val) => unsafe { env::set_var("AGY_KEYRING_DATA", val) },
+                None => unsafe { env::remove_var("AGY_KEYRING_DATA") },
             }
         }
     }

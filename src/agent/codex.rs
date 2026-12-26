@@ -118,13 +118,21 @@ impl CodexAgent {
         fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
     }
 
-    /// Parse identity from auth data
+    /// Parse identity from auth data.
+    ///
+    /// 真实 Codex token 的身份位于 `https://api.openai.com/auth` claims：
+    /// `chatgpt_account_id` 标识 workspace/account，`chatgpt_user_id`（或旧
+    /// `user_id`）标识用户。二者可用时使用 workspace 感知 key
+    /// `codex:<account_id>:<user_id>`，避免同一用户的个人账号与 Team 账号
+    /// 因 email 相同而互相覆盖；不含这些 claims 的旧文件保持 `codex:<sub>`。
     pub fn parse_identity(data: &[u8]) -> Result<(String, String, Option<String>, Option<String>)> {
         let auth: CodexAuthFile =
             serde_json::from_slice(data).context("Failed to parse Codex auth.json schema")?;
 
         let mut email = String::new();
         let mut sub = String::new();
+        let mut user_id = String::new();
+        let mut account_id = String::new();
         let mut mode = "apikey".to_string();
         let mut plan = None;
 
@@ -132,18 +140,41 @@ impl CodexAgent {
             if tokens.access_token.is_some() {
                 mode = "oauth".to_string();
             }
-            if let Some(id_tok) = &tokens.id_token {
-                if let Some(claims) = CodexJwtClaims::from_jwt(id_tok) {
-                    if let Some(e) = claims.email {
-                        email = e;
+            for token in [tokens.id_token.as_deref(), tokens.access_token.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let Some(claims) = CodexJwtClaims::from_jwt(token) else {
+                    continue;
+                };
+                if email.is_empty() {
+                    email = claims
+                        .email
+                        .or_else(|| claims.profile.and_then(|profile| profile.email))
+                        .unwrap_or_default();
+                }
+                if sub.is_empty() {
+                    sub = claims.sub.unwrap_or_default();
+                }
+                if plan.is_none() {
+                    plan = claims.plan.or_else(|| {
+                        claims
+                            .auth
+                            .as_ref()
+                            .and_then(|auth| auth.chatgpt_plan_type.clone())
+                    });
+                }
+                if let Some(auth) = claims.auth {
+                    if account_id.is_empty() {
+                        account_id = auth.chatgpt_account_id.unwrap_or_default();
                     }
-                    if let Some(s) = claims.sub {
-                        sub = s;
-                    }
-                    if let Some(p) = claims.plan {
-                        plan = Some(p);
+                    if user_id.is_empty() {
+                        user_id = auth.chatgpt_user_id.or(auth.user_id).unwrap_or_default();
                     }
                 }
+            }
+            if account_id.is_empty() {
+                account_id = tokens.account_id.clone().unwrap_or_default();
             }
         }
 
@@ -155,8 +186,16 @@ impl CodexAgent {
             }
         }
 
-        let key = if !sub.is_empty() {
-            format!("codex:{}", sub)
+        let identity_user = if !user_id.trim().is_empty() {
+            user_id.trim().to_string()
+        } else {
+            sub.trim().to_string()
+        };
+        let identity_account = account_id.trim().to_string();
+        let key = if !identity_account.is_empty() && !identity_user.is_empty() {
+            format!("codex:{}:{}", identity_account, identity_user)
+        } else if !identity_user.is_empty() {
+            format!("codex:{}", identity_user)
         } else {
             format!("codex:{}", email)
         };
@@ -282,13 +321,9 @@ impl CodexAgent {
         let idx = reg.find(query)?;
         let target_account = reg.accounts[idx].clone();
 
-        // 1. If current auth file exists, back it up
-        if let Ok(current_data) = self.read_auth_raw() {
-            let backup_label = reg.active.as_deref().unwrap_or("current");
-            let _ = store.backup_file(&current_data, backup_label);
-        }
-
-        // 2. Read and decrypt target account snapshot
+        // 不再把桌面 auth.json 明文复制到 backups/；需要备份时使用 `ags export`
+        // 生成独立口令加密的便携归档。
+        // 1. Read and decrypt target account snapshot
         let target_data = store.read_account(&target_account.key, crypto)?;
 
         // 3. Atomically write to auth.json
@@ -786,7 +821,15 @@ impl AgentApp for CodexAgent {
         let matched = reg
             .accounts
             .iter()
-            .find(|a| a.key == identity.key || a.email.eq_ignore_ascii_case(&identity.email));
+            .find(|a| a.key == identity.key)
+            .or_else(|| {
+                let mut by_email = reg
+                    .accounts
+                    .iter()
+                    .filter(|a| a.email.eq_ignore_ascii_case(&identity.email));
+                let first = by_email.next()?;
+                by_email.next().is_none().then_some(first)
+            });
         let in_registry = matched.is_some();
         let is_active = reg.active.as_deref() == Some(&identity.key);
         let store_alias = matched.and_then(|a| a.alias.clone());
@@ -815,7 +858,7 @@ impl AgentApp for CodexAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::plain::PlaintextCryptoProvider;
+    use crate::crypto::env::EnvCryptoProvider;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -839,7 +882,7 @@ mod tests {
 
         let store_dir = dir.path().join("agent_store");
         let store = Store::new(store_dir);
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-codex-test-key"));
 
         // Add
         let (acc, is_update) = agent.add(Some("my-account"), &store, &crypto).unwrap();
@@ -979,7 +1022,7 @@ mod tests {
         let codex_home = dir.path().join("codex_home");
         let agent = CodexAgent::with_home(codex_home);
         let store = Store::new(dir.path().join("store"));
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-codex-test-key"));
 
         // Must succeed without errors on empty registry
         let res = agent.usage(&store, &crypto).await;
@@ -992,7 +1035,7 @@ mod tests {
         let codex_home = dir.path().join("codex_home");
         let agent = CodexAgent::with_home(codex_home);
         let store = Store::new(dir.path().join("store"));
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-codex-test-key"));
 
         let mut reg = store.load_registry().unwrap();
         // Account 1: Missing snapshot file in store
@@ -1117,7 +1160,7 @@ mod tests {
         fs::create_dir_all(&codex_home).unwrap();
         let agent = CodexAgent::with_home(codex_home.clone());
         let store = Store::new(dir.path().join("store"));
-        let crypto = PlaintextCryptoProvider;
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-codex-test-key"));
 
         // Test metadata
         assert_eq!(agent.id(), "codex");

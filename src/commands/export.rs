@@ -9,17 +9,13 @@ pub struct ExportArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Archive encryption key (will prompt interactively if not provided)
-    #[arg(short, long, visible_alias = "key")]
-    pub password: Option<String>,
-
     /// Target agent to export (e.g. codex, agy; defaults to all)
     #[arg(long)]
     pub agent: Option<String>,
 }
 
 pub fn execute(base_dir: &Path, args: ExportArgs) -> Result<()> {
-    let password = crate::commands::prompt_password(args.password.as_deref(), true)?;
+    let password = crate::commands::prompt_password(true)?;
 
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let output_path = args
