@@ -75,7 +75,6 @@ fn codex_login_help_documents_official_isolated_flow() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("official Codex CLI"));
     assert!(stdout.contains("--device-auth"));
-    assert!(stdout.contains("--force"));
     assert!(stdout.contains("CODEX_HOME"));
     assert!(stdout.contains("desktop login"));
 }

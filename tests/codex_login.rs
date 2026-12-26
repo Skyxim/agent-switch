@@ -275,7 +275,7 @@ fn login_imports_synthetic_oauth_only_from_isolated_home_and_cleans_up() {
 }
 
 #[test]
-fn repeat_requires_force_and_force_updates_atomically() {
+fn repeat_replaces_existing_account_atomically() {
     let dir = prepare_root("ok");
     let root = dir.path();
     let key = "synthetic-ags-key-not-real";
@@ -285,12 +285,7 @@ fn repeat_requires_force_and_force_updates_atomically() {
     let before = store.read_account_ciphertext(&account_key).unwrap();
 
     let repeat = run_login(root, "ok", &["work"], Some(key));
-    assert!(!repeat.status.success());
-    assert!(String::from_utf8_lossy(&repeat.stderr).contains("already exists"));
-    assert_eq!(store.read_account_ciphertext(&account_key).unwrap(), before);
-
-    let forced = run_login(root, "ok", &["work", "--force"], Some(key));
-    assert!(forced.status.success());
+    assert!(repeat.status.success());
     let after = store.read_account_ciphertext(&account_key).unwrap();
     assert_ne!(after, before);
     assert_eq!(classify_snapshot(&after), SnapshotFrame::AesV1);
@@ -312,7 +307,7 @@ fn failures_cancel_without_changing_existing_account_or_leaking_auth() {
     assert!(!root.join("ags-home/codex/registry.json").exists());
     for mode in ["invalid", "missing", "apikey"] {
         write_mock_login_codex(&root.join("bin/codex"), mode);
-        let output = run_login(root, mode, &["work", "--force"], Some(key));
+        let output = run_login(root, mode, &["work"], Some(key));
         assert!(!output.status.success(), "mode {mode} should fail");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -390,7 +385,7 @@ fn failed_or_cancelled_login_preserves_existing_account_and_cleans_up() {
 
     for mode in ["fail", "invalid", "missing", "apikey"] {
         write_mock_login_codex(&root.join("bin/codex"), mode);
-        let output = run_login(root, mode, &["work", "--force"], Some(key));
+        let output = run_login(root, mode, &["work"], Some(key));
         assert!(!output.status.success(), "mode {mode} should fail");
         assert_eq!(
             store.read_account_ciphertext(&key_before).unwrap(),
@@ -400,7 +395,7 @@ fn failed_or_cancelled_login_preserves_existing_account_and_cleans_up() {
     }
 
     write_mock_login_codex(&root.join("bin/codex"), "hang");
-    let mut child = run_login_command(root, &["work", "--force"], Some(key))
+    let mut child = run_login_command(root, &["work"], Some(key))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -48,7 +48,7 @@ impl Default for CodexLoginOptions {
 
 /// 使用官方 Codex CLI 登录一个新账号，并保存到 AGS 加密存储。
 ///
-/// 默认拒绝覆盖已存在的同一 ChatGPT 身份；`force=true` 时才显式替换。
+/// 已存在的同一 ChatGPT 身份默认替换并原子保存。
 /// 无论成功、失败还是取消，都不会修改默认 `CODEX_HOME`、桌面登录或 registry
 /// 的 active 身份（仅在空注册表首次登录时保持 active 为空）。
 pub async fn login_codex_account(
@@ -56,14 +56,12 @@ pub async fn login_codex_account(
     crypto: &dyn CryptoProvider,
     alias: Option<&str>,
     device_auth: bool,
-    force: bool,
 ) -> Result<CodexLoginReport> {
     login_codex_account_with_options(
         store,
         crypto,
         alias,
         device_auth,
-        force,
         CodexLoginOptions::default(),
     )
     .await
@@ -75,7 +73,6 @@ pub async fn login_codex_account_with_options(
     crypto: &dyn CryptoProvider,
     alias: Option<&str>,
     device_auth: bool,
-    force: bool,
     options: CodexLoginOptions,
 ) -> Result<CodexLoginReport> {
     validate_alias(alias)?;
@@ -109,7 +106,7 @@ pub async fn login_codex_account_with_options(
         }
     };
 
-    save_login_auth(store, crypto, alias, &raw, force)
+    save_login_auth(store, crypto, alias, &raw)
 }
 
 struct LoginHome {
@@ -334,19 +331,10 @@ fn save_login_auth(
     crypto: &dyn CryptoProvider,
     alias: Option<&str>,
     raw: &[u8],
-    force: bool,
 ) -> Result<CodexLoginReport> {
     let (key, email, plan, mode) = CodexAgent::parse_identity(raw)
         .map_err(|_| anyhow::anyhow!("无法识别官方 Codex 登录账号"))?;
     let mut registry = store.load_registry().context("无法读取 Codex 账号注册表")?;
-    let existing_index = registry.find_by_key_or_email(&key, &email);
-    if existing_index.is_some() && !force {
-        bail!(
-            "Codex account already exists for '{}' ({}); use --force to replace it",
-            alias.unwrap_or(&email),
-            email
-        );
-    }
 
     let account = Account {
         key: key.clone(),
@@ -551,26 +539,19 @@ mod tests {
     }
 
     #[test]
-    fn save_is_atomic_and_rejects_unforced_duplicate() {
+    fn save_replaces_existing_account_atomically() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().join("codex"));
         let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-key"));
         let raw = synthetic_auth();
 
-        let first = save_login_auth(&store, &crypto, Some("work"), &raw, false).unwrap();
+        let first = save_login_auth(&store, &crypto, Some("work"), &raw).unwrap();
         assert!(!first.updated);
         assert!(store.load_registry().unwrap().active.is_none());
         let before = store.read_account_ciphertext(&first.account.key).unwrap();
 
-        let duplicate = save_login_auth(&store, &crypto, Some("work"), &raw, false).unwrap_err();
-        assert!(duplicate.to_string().contains("already exists"));
-        assert_eq!(
-            store.read_account_ciphertext(&first.account.key).unwrap(),
-            before
-        );
-
-        let forced = save_login_auth(&store, &crypto, Some("work"), &raw, true).unwrap();
-        assert!(forced.updated);
+        let replaced = save_login_auth(&store, &crypto, Some("work"), &raw).unwrap();
+        assert!(replaced.updated);
         assert_eq!(store.load_registry().unwrap().accounts.len(), 1);
         assert_ne!(
             store.read_account_ciphertext(&first.account.key).unwrap(),

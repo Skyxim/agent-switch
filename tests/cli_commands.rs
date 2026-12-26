@@ -69,7 +69,6 @@ fn cli_codex_login_parses_isolated_login_options() {
         "login",
         "work",
         "--device-auth",
-        "--force",
     ])
     .unwrap();
     assert!(matches!(
@@ -78,7 +77,6 @@ fn cli_codex_login_parses_isolated_login_options() {
             subcommand: agent_switch::commands::CodexCommands::Login {
                 name: Some(name),
                 device_auth: true,
-                force: true,
             }
         } if name == "work"
     ));
@@ -90,7 +88,6 @@ fn cli_codex_login_parses_isolated_login_options() {
             subcommand: agent_switch::commands::CodexCommands::Login {
                 name: None,
                 device_auth: false,
-                force: false,
             }
         }
     ));
