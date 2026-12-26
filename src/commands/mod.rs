@@ -209,6 +209,24 @@ pub enum CodexCommands {
         name: Option<String>,
     },
 
+    /// Log in through the official Codex CLI in an isolated CODEX_HOME
+    ///
+    /// Uses the official browser OAuth flow (or --device-auth), then imports
+    /// only the resulting ChatGPT credentials into the encrypted AGS store.
+    /// Never changes the desktop login or the global active account.
+    Login {
+        /// Optional alias for this account
+        name: Option<String>,
+
+        /// Use Codex's official device authorization flow
+        #[arg(long)]
+        device_auth: bool,
+
+        /// Replace an existing account with the same ChatGPT identity
+        #[arg(long, alias = "overwrite")]
+        force: bool,
+    },
+
     /// List all saved Codex accounts
     #[command(alias = "ls")]
     List,

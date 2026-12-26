@@ -62,6 +62,41 @@ fn cli_run_alias_and_old_sw_compatibility() {
 }
 
 #[test]
+fn cli_codex_login_parses_isolated_login_options() {
+    let command = agent_switch::commands::Cli::try_parse_from([
+        "ags",
+        "codex",
+        "login",
+        "work",
+        "--device-auth",
+        "--force",
+    ])
+    .unwrap();
+    assert!(matches!(
+        command.command,
+        agent_switch::commands::Commands::Codex {
+            subcommand: agent_switch::commands::CodexCommands::Login {
+                name: Some(name),
+                device_auth: true,
+                force: true,
+            }
+        } if name == "work"
+    ));
+
+    let minimal = agent_switch::commands::Cli::try_parse_from(["ags", "codex", "login"]).unwrap();
+    assert!(matches!(
+        minimal.command,
+        agent_switch::commands::Commands::Codex {
+            subcommand: agent_switch::commands::CodexCommands::Login {
+                name: None,
+                device_auth: false,
+                force: false,
+            }
+        }
+    ));
+}
+
+#[test]
 fn cli_migrate_does_not_accept_inline_secret_flags() {
     let err = agent_switch::commands::Cli::try_parse_from([
         "ags",
