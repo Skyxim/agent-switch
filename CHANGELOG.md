@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-27
+
+### Fixed
+
+- 收敛 Codex 独立会话为认证包装，交由原版 Codex 处理配置、provider、profile、历史与恢复行为。
+- 更新系统凭据库默认存储与交互式归档口令的文档说明。
+
 ## [1.1.0] - 2026-12-26
 
 ### Added

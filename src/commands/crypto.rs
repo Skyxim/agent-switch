@@ -4,7 +4,7 @@ use anyhow::Result;
 use colored::Colorize;
 use std::path::Path;
 
-/// 处理 `ags crypto migrate` 子命令。
+/// 处理 `ags crypto` 子命令。
 pub fn handle_crypto(base_dir: &Path, cmd: CryptoCommands) -> Result<()> {
     match cmd {
         CryptoCommands::Migrate { preview, yes } => {

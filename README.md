@@ -5,7 +5,7 @@ AI Agent (Codex & Antigravity) 多账号凭证切换与配额管理工具。
 ## 功能特性
 
 - **多账号切换**：统一管理 OpenAI Codex 与 Google Antigravity 账号凭证，支持查看账号列表并快速切换当前活跃账号。
-- **凭据存储方式**：当前仅支持通过环境变量密钥进行加密存储；若未设置密钥，则以明文形式保存。
+- **凭据存储方式**：默认使用 AES-256-GCM 加密，主密钥保存在系统凭据库（macOS Keychain、Linux Secret Service、Windows Credential Manager）；旧明文仅作只读兼容并支持显式迁移。
 - **导出与导入**：支持将账号凭据导出为加密备份归档，方便在不同设备间迁移与恢复。
 - **配额与用量**：查询各 Codex 账号的 5 小时与每周限额，以及 Antigravity CLI 当前登录账号的用量。
 
@@ -14,11 +14,11 @@ AI Agent (Codex & Antigravity) 多账号凭证切换与配额管理工具。
 `ags` 支持以下两个环境变量：
 
 - `AGS_HOME`：配置与数据存储根目录（默认 `~/.config/agent-switch`）。
-- `AGS_KEY`：凭据存储加密密钥。
+- `AGS_KEY`：显式选择 `env` 引擎时使用的存储加密密钥；未设置 `AGS_CRYPTO_PROVIDER` 时默认使用系统凭据库，不会静默降级为明文。
 
-### 局限性与安全建议
+### 安全建议
 
-当前版本仅支持通过环境变量密钥进行加密存储。若在 Shell 配置文件（如 `~/.bashrc`、`~/.zshrc`）中静态写入 `export AGS_KEY="..."`，存在一定的安全隐患：
+默认主密钥由系统凭据库管理，无需在 Shell 配置文件中保存。若显式使用 `env` 引擎并在 Shell 配置文件（如 `~/.bashrc`、`~/.zshrc`）中静态写入 `export AGS_KEY="..."`，存在以下风险：
 
 - 密钥可能被记录到 Shell 历史命令中；
 - 暴露在系统进程环境中（如通过进程查看工具可能对其他同权限进程可见）；
@@ -96,17 +96,17 @@ ags agy rm <name>        # 删除账号
 ags agy usage            # 通过 agy -p /usage 查看当前登录账号的用量
 
 # ================= 导出与导入 =================
-# 导出加密备份归档（支持交互输入口令或传参）
-ags export -k "my-archive-password"
+# 导出加密备份归档（交互输入口令，不在命令行中传递密钥）
+ags export
 
 # 导出指定 Agent 并自定义输出文件路径
-ags export --agent codex -o ./codex-backup.agx -k "my-archive-password"
+ags export --agent codex -o ./codex-backup.agx
 
 # 导入加密备份归档
-ags import ./ags-backup.agx -k "my-archive-password"
+ags import ./ags-backup.agx
 
 # 导入时如遇旧不兼容数据直接清理重置
-ags import ./ags-backup.agx -k "my-archive-password" --clean
+ags import ./ags-backup.agx --clean
 ```
 
 `ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。再次登录同一 ChatGPT 身份时会原子替换已有快照；失败或取消不会改动已有快照。
