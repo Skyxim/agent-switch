@@ -15,7 +15,9 @@ use crate::config::load_global_config;
 use crate::crypto::plain::MAGIC_PLAIN;
 use crate::crypto::{CryptoManager, CryptoProvider};
 use crate::util::{atomic_write, ensure_private_dir};
-use crate::vault::{classify_snapshot, snapshot_aes_scheme, Registry, SnapshotFrame, Store};
+use crate::vault::{
+    classify_snapshot, probe_provider_write, verify_provider_frame, Registry, SnapshotFrame, Store,
+};
 
 /// 备份文件魔数 (7 字节)
 pub const ARCHIVE_MAGIC: &[u8; 7] = b"AGSEXP1";
@@ -646,13 +648,14 @@ pub fn check_agent_compatibility(
         let snap_path = store.snapshot_path(&acc.key);
         expected_snapshots.insert(snap_path.clone());
         if snap_path.exists() {
-            match fs::read(&snap_path).map(|bytes| classify_snapshot(&bytes)) {
-                Ok(SnapshotFrame::AesV1) => {}
-                Ok(SnapshotFrame::Plaintext) | Ok(SnapshotFrame::Unframed) => {
-                    return CompatibilityStatus::Incompatible(format!(
-                        "账号 '{}' 仍是旧明文或未加密封装，请先运行 `ags crypto migrate --preview` 迁移，或使用 --clean 清理",
-                        acc.key
-                    ));
+            match fs::read(&snap_path) {
+                Ok(bytes) => {
+                    if matches!(classify_snapshot(&bytes), SnapshotFrame::Unframed) {
+                        return CompatibilityStatus::Incompatible(format!(
+                            "账号 '{}' 仍是无帧头旧格式，请先运行 `ags crypto migrate --preview` 迁移，或使用 --clean 清理",
+                            acc.key
+                        ));
+                    }
                 }
                 Err(e) => {
                     return CompatibilityStatus::Incompatible(format!(
@@ -715,14 +718,11 @@ pub fn check_agent_compatibility(
         if bytes.starts_with(ARCHIVE_MAGIC) || bytes.starts_with(RECOVERY_MAGIC) {
             continue;
         }
-        match classify_snapshot(&bytes) {
-            SnapshotFrame::AesV1 => {}
-            SnapshotFrame::Plaintext | SnapshotFrame::Unframed => {
-                return CompatibilityStatus::Incompatible(format!(
-                    "备份目录存在旧明文或未加密封装文件 {}，请先运行 `ags crypto migrate --preview`，或使用 --clean 将其纳入加密恢复包后清理",
-                    path.display()
-                ));
-            }
+        if matches!(classify_snapshot(&bytes), SnapshotFrame::Unframed) {
+            return CompatibilityStatus::Incompatible(format!(
+                "备份目录存在无帧头旧文件 {}，请先运行 `ags crypto migrate --preview`，或使用 --clean 将其纳入加密恢复包后清理",
+                path.display()
+            ));
         }
     }
 
@@ -928,23 +928,9 @@ fn create_private_dir(path: &Path) -> Result<()> {
     ensure_private_dir(path).with_context(|| format!("无法创建私有备份目录: {}", path.display()))
 }
 
-fn ensure_import_target_secure(crypto: &dyn CryptoProvider) -> Result<()> {
-    let probe = b"agent-switch import probe";
-    let encrypted = crypto
-        .encrypt(probe)
-        .context("无法使用当前目标存储引擎的 AES-256-GCM 加密凭据：请检查系统凭据库是否可用，或显式配置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY")?;
-    if classify_snapshot(&encrypted) != SnapshotFrame::AesV1
-        || !matches!(snapshot_aes_scheme(&encrypted), Some(1) | Some(2))
-    {
-        bail!("当前目标存储引擎未启用 AES-256-GCM，拒绝将凭据以明文写入");
-    }
-    let decrypted = crypto
-        .decrypt(&encrypted)
-        .context("无法验证目标存储引擎的加密结果")?;
-    if decrypted != probe {
-        bail!("目标存储引擎加密自检失败：解密结果不一致");
-    }
-    Ok(())
+fn ensure_import_target_usable(crypto: &dyn CryptoProvider) -> Result<()> {
+    probe_provider_write(crypto, b"agent-switch import probe")
+        .context("无法使用当前目标存储引擎写入凭据：请检查系统凭据库、AGS_KEY 或 plain 配置")
 }
 
 fn build_raw_recovery_bundle(agent_dir: &Path, agent: &str) -> Result<RecoveryBundle> {
@@ -1271,8 +1257,8 @@ fn restore_recovery_bundle_with_crypto(
     let validated = validate_recovery_bundle(&bundle, base_dir)?;
 
     // 恢复包可能来自不可信设备；在创建备份或改动任何目标目录前确认当前
-    // 目标引擎会生成 AES-256-GCM，而不是把旧明文恢复出来。
-    ensure_import_target_secure(local_crypto)?;
+    // 目标引擎可写，且输出帧与显式选择的存储引擎一致。
+    ensure_import_target_usable(local_crypto)?;
 
     let agent = validated.agent.clone();
     let (store, agent_dir) = resolve_agent_store(base_dir, &agent);
@@ -1290,7 +1276,7 @@ fn restore_recovery_bundle_with_crypto(
         let encrypted = local_crypto
             .encrypt(&plaintext)
             .with_context(|| format!("无法使用当前目标引擎重新加密恢复快照（{}）", relative))?;
-        verify_secure_snapshot(&encrypted)?;
+        verify_provider_frame(&encrypted, local_crypto)?;
         if local_crypto.decrypt(&encrypted)? != plaintext {
             bail!("恢复快照加密自检失败：解密结果不一致");
         }
@@ -1369,7 +1355,7 @@ fn restore_recovery_bundle_with_crypto(
     let apply = (|| -> Result<()> {
         for (path, bytes) in &snapshot_files {
             let encrypted = local_crypto.encrypt(bytes)?;
-            verify_secure_snapshot(&encrypted)?;
+            verify_provider_frame(&encrypted, local_crypto)?;
             atomic_write(path, &encrypted)?;
         }
         atomic_write(&store.registry_path(), &registry_bytes)?;
@@ -1389,7 +1375,7 @@ fn restore_recovery_bundle_with_crypto(
         for (path, expected) in &snapshot_files {
             let actual = fs::read(path)
                 .with_context(|| format!("无法重新读取恢复快照: {}", path.display()))?;
-            verify_secure_snapshot(&actual)?;
+            verify_provider_frame(&actual, local_crypto)?;
             let plaintext = local_crypto
                 .decrypt(&actual)
                 .with_context(|| format!("恢复后无法解密快照: {}", path.display()))?;
@@ -1415,7 +1401,7 @@ fn restore_recovery_bundle_with_crypto(
     })
 }
 
-/// 只读取文件头，拒绝把未知/明文格式交给普通导入或恢复流程。
+/// 只读取文件头，拒绝把未知格式交给普通导入或恢复流程。
 pub fn inspect_import_input(input_path: &Path) -> Result<ImportInputKind> {
     use std::io::Read;
 
@@ -1471,15 +1457,6 @@ fn decode_recovery_snapshot(raw: &[u8], local_crypto: &dyn CryptoProvider) -> Re
         bail!("恢复包中的账号快照不是 JSON 对象");
     }
     Ok(plaintext)
-}
-
-fn verify_secure_snapshot(bytes: &[u8]) -> Result<()> {
-    if classify_snapshot(bytes) != SnapshotFrame::AesV1
-        || !matches!(snapshot_aes_scheme(bytes), Some(1) | Some(2))
-    {
-        bail!("目标存储引擎未生成受支持的 AES-256-GCM 快照");
-    }
-    Ok(())
 }
 
 /// 导出存储无关且高强度口令加密的便携迁移归档包
@@ -1569,8 +1546,7 @@ pub fn run_import(opts: &ImportOptions) -> Result<ImportReport> {
 /// 导入独立的 `AGSREC1` 不兼容数据恢复包，并将其中旧快照转换为当前安全引擎。
 ///
 /// `AGSREC1` 文件使用独立密码加密，不依赖原机器的 Keychain/AGS_KEY，因此可跨设备
-/// 恢复。任何明文、旧密钥快照都不会直接写回；恢复前先验证当前目标引擎为
-/// AES-256-GCM，并保存一份本次操作的加密恢复备份。
+/// 恢复。恢复前先验证当前目标引擎可写，并保存一份本次操作的加密恢复备份。
 pub fn restore_recovery_bundle(opts: &ImportOptions) -> Result<RecoveryImportReport> {
     let global_config = load_global_config(&opts.base_dir)?;
     let local_crypto =
@@ -1609,8 +1585,8 @@ pub(crate) fn run_import_with_crypto(
         .with_context(|| format!("无法读取备份文件: {}", opts.input_path.display()))?;
     let archive = decrypt_archive(&encrypted_data, &opts.password)?;
 
-    // 在任何备份、清理或写入前确认目标引擎确实会加密。
-    ensure_import_target_secure(local_crypto)?;
+    // 在任何备份、清理或写入前确认目标引擎可写且帧格式正确。
+    ensure_import_target_usable(local_crypto)?;
 
     let mut selected: Vec<(&String, &AppArchiveData)> = archive
         .apps
@@ -1739,7 +1715,7 @@ pub(crate) fn run_import_with_crypto(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::{Account, Registry};
+    use crate::vault::{snapshot_aes_scheme, Account, Registry};
     use chrono::Utc;
     use tempfile::tempdir;
 
@@ -2583,7 +2559,10 @@ mod tests {
         };
 
         let err = run_import_with_crypto(&opts, &FailingProvider).unwrap_err();
-        assert!(err.to_string().contains("凭据库") || err.to_string().contains("加密"));
+        assert!(
+            err.to_string().contains("凭据库") || err.to_string().contains("写入"),
+            "unexpected error: {err:#}"
+        );
         assert!(!err.to_string().contains("synthetic"));
         assert_eq!(
             fs::read(dest_store.registry_path()).unwrap(),
@@ -2598,19 +2577,17 @@ mod tests {
         assert!(!base_dir.join("codex/backups").exists());
 
         let plain = CryptoManager::create_provider(Some("plain"), None);
-        let err = run_import_with_crypto(&opts, &*plain).unwrap_err();
-        assert!(err.to_string().contains("AES-256-GCM"));
+        let mut plain_opts = opts.clone();
+        plain_opts.clean_incompatible = true;
+        let report = run_import_with_crypto(&plain_opts, &*plain).unwrap();
+        assert_eq!(report.total_accounts, 1);
+        let imported = dest_store.read_account("codex:acc", &*plain).unwrap();
+        assert_eq!(imported, secret);
+        let imported_ciphertext = dest_store.read_account_ciphertext("codex:acc").unwrap();
         assert_eq!(
-            fs::read(dest_store.registry_path()).unwrap(),
-            before_registry
+            classify_snapshot(&imported_ciphertext),
+            SnapshotFrame::Plaintext
         );
-        assert_eq!(
-            dest_store
-                .read_account_ciphertext("codex:existing")
-                .unwrap(),
-            before_snapshot
-        );
-        assert!(!base_dir.join("codex/backups").exists());
     }
 
     #[test]
@@ -2684,16 +2661,22 @@ mod tests {
         .is_err());
         assert!(!base_dir.join("codex").exists());
 
-        let invalid_target = crate::crypto::plain::PlaintextCryptoProvider;
-        let err = restore_recovery_bundle_with_crypto(
+        let plain_target = crate::crypto::plain::PlaintextCryptoProvider;
+        let plain_report = restore_recovery_bundle_with_crypto(
             &base_dir,
             &recovery_file,
             "synthetic-recovery-pass",
-            &invalid_target,
+            &plain_target,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("AES-256-GCM"));
-        assert!(!target_store.accounts_dir().exists());
+        .unwrap();
+        assert_eq!(plain_report.restored_files, 1);
+        let snapshot_id = recovery_file_id_for_key("codex:synthetic");
+        let plain_path = target_store
+            .accounts_dir()
+            .join(format!("{}.json", snapshot_id));
+        let plain_bytes = fs::read(&plain_path).unwrap();
+        assert_eq!(classify_snapshot(&plain_bytes), SnapshotFrame::Plaintext);
+        assert_eq!(plain_target.decrypt(&plain_bytes).unwrap(), secret);
 
         let report = restore_recovery_bundle_with_crypto(
             &base_dir,

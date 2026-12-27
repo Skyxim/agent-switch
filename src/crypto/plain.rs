@@ -11,17 +11,18 @@ impl CryptoProvider for PlaintextCryptoProvider {
     }
 
     fn description(&self) -> String {
-        "Legacy plaintext storage (read-only compatibility; magic: AGSPLAIN)".to_string()
+        "Plaintext storage (explicit, unencrypted; magic: AGSPLAIN)".to_string()
     }
 
     fn is_encrypted_configured(&self) -> bool {
         false
     }
 
-    fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
-        bail!(
-            "plain 旧存储引擎仅保留只读兼容，拒绝新写入；请使用 system 凭据库，或显式设置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY，并运行 `ags crypto migrate --preview` 迁移旧数据"
-        )
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut framed = Vec::with_capacity(MAGIC_PLAIN.len() + plaintext.len());
+        framed.extend_from_slice(MAGIC_PLAIN);
+        framed.extend_from_slice(plaintext);
+        Ok(framed)
     }
 
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
@@ -41,15 +42,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_plain_is_read_only_and_decrypts_legacy_frames() {
+    fn test_plain_encrypts_and_decrypts_framed_data() {
         let p = PlaintextCryptoProvider;
-        let data = b"hello synthetic legacy token";
-        let mut legacy = MAGIC_PLAIN.to_vec();
-        legacy.extend_from_slice(data);
-        assert_eq!(p.decrypt(&legacy).unwrap(), data);
+        let data = b"hello synthetic plaintext token";
+        let framed = p.encrypt(data).unwrap();
+        assert_eq!(p.decrypt(&framed).unwrap(), data);
         assert_eq!(p.decrypt(data).unwrap(), data);
-        let error = p.encrypt(data).unwrap_err().to_string();
-        assert!(error.contains("只读"));
-        assert!(error.contains("拒绝新写入"));
     }
 }

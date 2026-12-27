@@ -5,7 +5,7 @@ AI Agent (Codex & Antigravity) 多账号凭证切换与配额管理工具。
 ## 功能特性
 
 - **多账号切换**：统一管理 OpenAI Codex 与 Google Antigravity 账号凭证，支持查看账号列表并快速切换当前活跃账号。
-- **凭据存储方式**：默认使用 AES-256-GCM 加密，主密钥保存在系统凭据库（macOS Keychain、Linux Secret Service、Windows Credential Manager）；旧明文仅作只读兼容并支持显式迁移。
+- **凭据存储方式**：默认使用 AES-256-GCM 加密，主密钥保存在系统凭据库（macOS Keychain、Linux Secret Service、Windows Credential Manager）；也可显式选择 `env` 或 `plain`，并在 `system`、`env`、`plain` 之间迁移。
 - **导出与导入**：支持将账号凭据导出为加密备份归档，方便在不同设备间迁移与恢复。
 - **配额与用量**：查询各 Codex 账号的 5 小时与每周限额，以及 Antigravity CLI 当前登录账号的用量。
 

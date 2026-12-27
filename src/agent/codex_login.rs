@@ -1,13 +1,13 @@
-//! 在临时隔离的 `CODEX_HOME` 中调用官方 Codex 登录，并导入加密凭据。
+//! 在临时隔离的 `CODEX_HOME` 中调用官方 Codex 登录，并按当前存储引擎保存凭据。
 //!
 //! 本模块不实现 OAuth 协议，也不读取默认 `~/.codex/auth.json`。官方登录
-//! 完成后只读取临时目录中的认证材料，经现有账号识别与加密快照流程保存；
+//! 完成后只读取临时目录中的认证材料，经现有账号识别与快照流程保存；
 //! 临时环境以及任何失败路径上的明文认证文件都会被清理。
 
 use crate::agent::CodexAgent;
 use crate::crypto::CryptoProvider;
 use crate::util::atomic_write;
-use crate::vault::{classify_snapshot, snapshot_aes_scheme, Account, SnapshotFrame, Store};
+use crate::vault::{probe_provider_write, verify_provider_frame, Account, Store};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde_json::Value;
@@ -46,7 +46,7 @@ impl Default for CodexLoginOptions {
     }
 }
 
-/// 使用官方 Codex CLI 登录一个新账号，并保存到 AGS 加密存储。
+/// 使用官方 Codex CLI 登录一个新账号，并保存到 AGS 凭据存储。
 ///
 /// 已存在的同一 ChatGPT 身份默认替换并原子保存。
 /// 无论成功、失败还是取消，都不会修改默认 `CODEX_HOME`、桌面登录或 registry
@@ -76,9 +76,9 @@ pub async fn login_codex_account_with_options(
     options: CodexLoginOptions,
 ) -> Result<CodexLoginReport> {
     validate_alias(alias)?;
-    // 在启动官方登录前确认目标存储确实可用，避免用户完成登录后才发现只能
-    // 落盘明文或系统凭据库不可用。
-    ensure_secure_storage(crypto)?;
+    // 在启动官方登录前确认目标存储确实可写，避免用户完成登录后才发现
+    // 系统凭据库不可用或帧格式不匹配。
+    ensure_storage_usable(crypto)?;
 
     let login_home = create_login_home(options.temp_parent.as_deref())?;
     let auth_path = login_home.path.join("auth.json");
@@ -308,22 +308,9 @@ fn validate_alias(alias: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn ensure_secure_storage(crypto: &dyn CryptoProvider) -> Result<()> {
-    let encrypted = crypto.encrypt(LOGIN_STORAGE_PROBE).context(
-        "无法使用加密凭据库；登录前请检查系统凭据库，或显式配置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY",
-    )?;
-    if classify_snapshot(&encrypted) != SnapshotFrame::AesV1
-        || !matches!(snapshot_aes_scheme(&encrypted), Some(1) | Some(2))
-    {
-        bail!("凭据存储未启用 AES-256-GCM，拒绝保存登录结果");
-    }
-    let decrypted = crypto
-        .decrypt(&encrypted)
-        .context("无法验证加密凭据库的读写可用性")?;
-    if decrypted != LOGIN_STORAGE_PROBE {
-        bail!("加密凭据库自检失败，拒绝保存登录结果");
-    }
-    Ok(())
+fn ensure_storage_usable(crypto: &dyn CryptoProvider) -> Result<()> {
+    probe_provider_write(crypto, LOGIN_STORAGE_PROBE)
+        .context("无法使用当前凭据存储写入；登录前请检查系统凭据库、AGS_KEY 或 plain 配置")
 }
 
 fn save_login_auth(
@@ -358,18 +345,15 @@ fn save_login_auth(
     let write_result = (|| -> Result<CodexLoginReport> {
         store
             .write_account(&key, raw, crypto)
-            .context("无法加密保存 Codex 登录凭据")?;
+            .context("无法保存 Codex 登录凭据")?;
         let stored = store
             .read_account_ciphertext(&key)
-            .context("无法验证 Codex 登录凭据密文")?;
-        if classify_snapshot(&stored) != SnapshotFrame::AesV1
-            || !matches!(snapshot_aes_scheme(&stored), Some(1) | Some(2))
-        {
-            bail!("保存的 Codex 登录凭据不是受支持的 AES-256-GCM 密文");
-        }
+            .context("无法验证 Codex 登录凭据帧")?;
+        verify_provider_frame(&stored, crypto)
+            .context("保存的 Codex 登录凭据帧与当前存储引擎不匹配")?;
         let roundtrip = store
             .read_account(&key, crypto)
-            .context("无法验证 Codex 登录凭据解密结果")?;
+            .context("无法验证 Codex 登录凭据读取结果")?;
         if roundtrip != raw {
             bail!("Codex 登录凭据写入后校验不一致");
         }

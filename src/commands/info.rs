@@ -42,8 +42,13 @@ pub fn handle_info(base_dir: &Path, crypto: &dyn CryptoProvider) -> Result<()> {
     );
     if crypto.name() == "env" && !env_key_set {
         println!(
-            "Security Warning: env 模式未设置 {}，拒绝新写入明文；旧 AGSPLAIN 仅可读。请配置密钥或改用 system。",
+            "Security Warning: env 模式未设置 {}，拒绝新写入；请配置密钥、改用 system，或显式选择 plain。",
             ENV_VAR_NAME
+        );
+    }
+    if crypto.name() == "plain" {
+        println!(
+            "Security Warning: plain 模式以未加密的 AGSPLAIN 格式保存凭据；仅适用于明确接受明文存储的场景。"
         );
     }
 

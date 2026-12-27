@@ -5,7 +5,7 @@
 //! 登录流程注入。桌面默认 `auth.json` 不会在本流程中被读取或改写。
 
 use crate::crypto::CryptoProvider;
-use crate::vault::{classify_snapshot, snapshot_aes_scheme, Account, SnapshotFrame, Store};
+use crate::vault::{probe_provider_write, verify_provider_frame, Account, Store};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -627,23 +627,9 @@ fn is_loopback_http_endpoint(endpoint: &str) -> bool {
     )
 }
 
-fn ensure_secure_refresh_storage(crypto: &dyn CryptoProvider) -> Result<()> {
-    let probe = b"agent-switch isolated refresh storage probe";
-    let encrypted = crypto.encrypt(probe).context(
-        "无法使用加密凭据库：请检查系统凭据库，或显式配置 AGS_CRYPTO_PROVIDER=env 与 AGS_KEY",
-    )?;
-    if classify_snapshot(&encrypted) != SnapshotFrame::AesV1
-        || !matches!(snapshot_aes_scheme(&encrypted), Some(1) | Some(2))
-    {
-        bail!("凭据存储未启用 AES-256-GCM，无法安全写回刷新后的令牌");
-    }
-    let decrypted = crypto
-        .decrypt(&encrypted)
-        .context("无法验证加密凭据库的读写可用性")?;
-    if decrypted != probe {
-        bail!("加密凭据库自检失败，无法安全写回刷新后的令牌");
-    }
-    Ok(())
+fn ensure_refresh_storage(crypto: &dyn CryptoProvider) -> Result<()> {
+    probe_provider_write(crypto, b"agent-switch isolated refresh storage probe")
+        .context("无法使用当前凭据存储写入；请检查系统凭据库、AGS_KEY 或 plain 配置")
 }
 
 struct RefreshFileLock {
@@ -766,7 +752,7 @@ impl<'a> RefreshCoordinator<'a> {
         let raw = self
             .store
             .read_account(&self.account.key, self.crypto)
-            .context("无法读取待刷新账号的加密凭据")?;
+            .context("无法读取待刷新账号的凭据")?;
         let stored = CredentialSnapshot::parse(&raw, Some(&self.account))
             .context("待刷新账号的凭据格式无效，请重新登录")?;
         self.identity.ensure_same_principal(&stored.identity)?;
@@ -777,8 +763,8 @@ impl<'a> RefreshCoordinator<'a> {
             return Ok(state.refresh_result());
         }
 
-        ensure_secure_refresh_storage(self.crypto)
-            .context("刷新令牌前无法确认加密凭据存储可用；未发送 refresh token")?;
+        ensure_refresh_storage(self.crypto)
+            .context("刷新令牌前无法确认凭据存储可写；未发送 refresh token")?;
         let refresh_token = stored.refresh_token.clone().ok_or_else(|| {
             anyhow!(
                 "saved Codex account has no refresh token; re-login required with `ags codex add`"
@@ -798,8 +784,14 @@ impl<'a> RefreshCoordinator<'a> {
             .store
             .write_account(&self.account.key, &raw_next, self.crypto)
         {
-            return Err(error.context("刷新后的令牌无法写入加密凭据库；请重新登录并再次添加该账号"));
+            return Err(error.context("刷新后的令牌无法写入凭据存储；请重新登录并再次添加该账号"));
         }
+        let on_disk_ciphertext = self
+            .store
+            .read_account_ciphertext(&self.account.key)
+            .context("刷新后的令牌写入后无法读取凭据帧；请重新登录")?;
+        verify_provider_frame(&on_disk_ciphertext, self.crypto)
+            .context("刷新后的令牌帧与当前存储引擎不匹配；请重新登录")?;
         let on_disk = self
             .store
             .read_account(&self.account.key, self.crypto)
@@ -1771,7 +1763,7 @@ async fn run_isolated_bridge(
 mod tests {
     use super::*;
     use crate::crypto::env::EnvCryptoProvider;
-    use crate::vault::{Account, Store};
+    use crate::vault::{classify_snapshot, Account, SnapshotFrame, Store};
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -2696,6 +2688,88 @@ mod tests {
         assert_eq!(
             fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_plain_storage_refreshes_with_agsplain_frame() {
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().join("codex"));
+        let crypto = crate::crypto::plain::PlaintextCryptoProvider;
+        let account = synthetic_account("codex:synthetic-user", "synthetic@example.invalid");
+        let old_access = synthetic_jwt(
+            "synthetic-account",
+            "synthetic-user",
+            "synthetic@example.invalid",
+            "team",
+        );
+        let new_access = synthetic_jwt_with_signature(
+            "synthetic-account",
+            "synthetic-user",
+            "synthetic@example.invalid",
+            "team",
+            "synthetic-signature-plain-refresh",
+        );
+        let raw = synthetic_snapshot(
+            "synthetic-account",
+            "synthetic-user",
+            "synthetic@example.invalid",
+            "team",
+            &old_access,
+            "synthetic-plain-refresh-token",
+        );
+        store.write_account(&account.key, &raw, &crypto).unwrap();
+        let snapshot = CredentialSnapshot::parse(&raw, Some(&account)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response_access_token = new_access.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_body(&mut socket).await;
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["refresh_token"], "synthetic-plain-refresh-token");
+            let response_body = serde_json::to_string(&json!({
+                "access_token": response_access_token,
+                "refresh_token": "synthetic-plain-new-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }))
+            .unwrap();
+            write_http_response(&mut socket, 200, "OK", &response_body).await;
+        });
+
+        let coordinator = RefreshCoordinator::new(
+            store.clone(),
+            &crypto,
+            &account,
+            snapshot,
+            format!("http://{address}/oauth/token"),
+            "synthetic-client".to_string(),
+        )
+        .unwrap();
+        let result = coordinator
+            .refresh(&json!({"reason": "unauthorized", "previousAccountId": "synthetic-account"}))
+            .await
+            .unwrap();
+        assert_eq!(result["accessToken"], new_access);
+        server.await.unwrap();
+
+        let ciphertext = store.read_account_ciphertext(&account.key).unwrap();
+        assert_eq!(classify_snapshot(&ciphertext), SnapshotFrame::Plaintext);
+        assert!(ciphertext.starts_with(b"AGSPLAIN"));
+        let stored = CredentialSnapshot::parse(
+            &store.read_account(&account.key, &crypto).unwrap(),
+            Some(&account),
+        )
+        .unwrap();
+        assert_eq!(stored.access_token, new_access);
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("synthetic-plain-new-refresh")
         );
     }
 

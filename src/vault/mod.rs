@@ -18,9 +18,9 @@ pub type CredentialStore = Store;
 /// 凭据快照的封装类型。该值仅用于本地格式识别，绝不包含明文内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotFrame {
-    /// 旧版 AES-256-GCM 帧 (`AGSV1`)。
+    /// AES-256-GCM 帧 (`AGSV1`)。
     AesV1,
-    /// 旧版明文帧 (`AGSPLAIN`)。
+    /// 显式明文帧 (`AGSPLAIN`)。
     Plaintext,
     /// 无帧头旧数据，仅在明确迁移/只读兼容时使用。
     Unframed,
@@ -44,6 +44,46 @@ pub fn snapshot_aes_scheme(ciphertext: &[u8]) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// 校验 provider 产出的帧确实对应当前显式选择的存储引擎。
+///
+/// 该检查只做帧格式判断，不读取凭据内容；调用方仍需做一次读写自检。
+pub fn verify_provider_frame(ciphertext: &[u8], crypto: &dyn CryptoProvider) -> Result<()> {
+    match crypto.name() {
+        "plain" => {
+            if classify_snapshot(ciphertext) != SnapshotFrame::Plaintext {
+                bail!("plain 存储引擎未生成 AGSPLAIN 帧");
+            }
+        }
+        "system" => {
+            if classify_snapshot(ciphertext) != SnapshotFrame::AesV1
+                || snapshot_aes_scheme(ciphertext) != Some(1)
+            {
+                bail!("system 存储引擎未生成受支持的 AGSV1 加密帧");
+            }
+        }
+        "env" => {
+            if classify_snapshot(ciphertext) != SnapshotFrame::AesV1
+                || snapshot_aes_scheme(ciphertext) != Some(2)
+            {
+                bail!("env 存储引擎未生成受支持的 AGSV1 加密帧");
+            }
+        }
+        other => bail!("未知的目标存储引擎：{}", other),
+    }
+    Ok(())
+}
+
+/// 确认 provider 能写入目标帧、读取回来且内容一致。
+pub fn probe_provider_write(crypto: &dyn CryptoProvider, plaintext: &[u8]) -> Result<()> {
+    let framed = crypto.encrypt(plaintext)?;
+    verify_provider_frame(&framed, crypto)?;
+    let decrypted = crypto.decrypt(&framed)?;
+    if decrypted != plaintext {
+        bail!("目标存储引擎自检失败：解密结果不一致");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -105,19 +145,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn read_account(&self, key: &str, crypto: &dyn CryptoProvider) -> Result<Vec<u8>> {
-        self.read_account_with_legacy_readonly(key, crypto)
-    }
-
     /// 读取账号快照。
     ///
-    /// 新版 AES 快照严格由当前 provider 解密，密钥不可用或密文损坏时直接报错。
-    /// 仅对已识别为旧版 `AGSPLAIN` / 无帧头快照保留只读兼容；该兼容不会参与任何写入。
-    pub fn read_account_with_legacy_readonly(
-        &self,
-        key: &str,
-        crypto: &dyn CryptoProvider,
-    ) -> Result<Vec<u8>> {
+    /// AES 快照严格由当前 provider 解密，密钥不可用或密文损坏时直接报错。
+    /// `AGSPLAIN` 与无帧头旧数据保留兼容读取，避免仅读取旧数据时触发系统
+    /// 凭据库访问或创建主密钥；显式选择 plain 时写入仍由 plain provider 生成 `AGSPLAIN`。
+    pub fn read_account(&self, key: &str, crypto: &dyn CryptoProvider) -> Result<Vec<u8>> {
         let path = self.snapshot_path(key);
         if !path.exists() {
             bail!("Account snapshot file not found: {}", path.display());
@@ -128,8 +161,8 @@ impl Store {
             SnapshotFrame::AesV1 => crypto
                 .decrypt(&ciphertext)
                 .with_context(|| format!("Failed to decrypt account {}", key)),
-            // 旧格式只读兼容不调用当前 provider，避免仅读取旧数据时触发
-            // 系统凭据库访问或创建主密钥。
+            // 兼容读取不调用当前 provider，避免仅读取旧数据时触发系统
+            // 凭据库访问或创建主密钥。
             SnapshotFrame::Plaintext => Ok(ciphertext[MAGIC_PLAIN.len()..].to_vec()),
             SnapshotFrame::Unframed => Ok(ciphertext),
         }
@@ -175,11 +208,14 @@ impl Store {
     }
 
     pub fn backup_file(&self, data: &[u8], label: &str) -> Result<PathBuf> {
-        // 兼容入口只允许保存已经由当前 provider 加密的本地快照。
-        // 真实 auth.json 等明文凭据必须改用带独立口令的便携归档，禁止落盘到 backups/。
-        if classify_snapshot(data) != SnapshotFrame::AesV1 {
+        // 兼容入口只允许保存已有本地快照帧；真实 auth.json 等未封装明文
+        // 必须改用带独立口令的便携归档，禁止以无帧头形式落盘到 backups/。
+        if !matches!(
+            classify_snapshot(data),
+            SnapshotFrame::AesV1 | SnapshotFrame::Plaintext
+        ) {
             bail!(
-                "Refusing to write an unencrypted credential backup. Use `ags export` for portable encrypted backups."
+                "Refusing to write an unframed credential backup. Use `ags export` for portable encrypted backups."
             );
         }
 
@@ -306,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_backup_file_refuses_plaintext_and_keeps_encrypted_0600() {
+    fn test_backup_file_refuses_unframed_and_keeps_framed_0600() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
 
@@ -320,6 +356,11 @@ mod tests {
         let encrypted = crypto.encrypt(b"synthetic-secret").unwrap();
         let backup = store.backup_file(&encrypted, "current").unwrap();
         assert_eq!(fs::read(&backup).unwrap(), encrypted);
+
+        let mut plaintext = MAGIC_PLAIN.to_vec();
+        plaintext.extend_from_slice(b"synthetic-plain");
+        let plain_backup = store.backup_file(&plaintext, "plain").unwrap();
+        assert_eq!(fs::read(&plain_backup).unwrap(), plaintext);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

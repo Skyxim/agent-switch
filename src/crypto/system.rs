@@ -4,8 +4,7 @@
 //! written to disk. The 256-bit key is generated from the OS secure random
 //! source and stored in the platform credential store. On platforms without a
 //! supported credential store, encryption returns an explicit error; callers
-//! must explicitly select the `env` engine instead (or use `plain` for
-//! read-only legacy compatibility).
+//! must explicitly select the `env` engine or `plain` engine instead.
 
 use super::env::MAGIC_V1;
 use super::plain::MAGIC_PLAIN;

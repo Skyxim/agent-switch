@@ -119,7 +119,7 @@ impl CryptoProvider for EnvCryptoProvider {
             }
             None => {
                 // 禁止把缺少密钥的环境引擎静默降级为明文写入。旧 AGSPLAIN
-                // 数据仍可由 decrypt 只读，迁移必须通过显式命令完成。
+                // 数据仍可由 decrypt 兼容读取；显式明文存储应选择 plain。
                 bail!(
                     "env 存储引擎未设置 {}，拒绝新写入；请设置 {}，或显式设置 AGS_CRYPTO_PROVIDER=system",
                     ENV_VAR_NAME, ENV_VAR_NAME
@@ -129,7 +129,7 @@ impl CryptoProvider for EnvCryptoProvider {
     }
 
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        // 旧明文帧仅保留读取兼容，写入路径始终要求加密。
+        // 旧明文帧保留读取兼容；env 写入路径始终要求加密。
         if ciphertext.starts_with(MAGIC_PLAIN) {
             return Ok(ciphertext[MAGIC_PLAIN.len()..].to_vec());
         }

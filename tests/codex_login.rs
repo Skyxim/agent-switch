@@ -343,32 +343,48 @@ fn device_auth_flag_is_passed_to_official_login() {
 }
 
 #[test]
-fn insecure_storage_fails_before_launching_codex() {
-    for (provider, key) in [("env", None), ("plain", None)] {
-        let dir = prepare_root("ok");
-        let root = dir.path();
-        let mut command = run_login_command(root, &["work"], key);
-        command.env("AGS_CRYPTO_PROVIDER", provider);
-        if key.is_none() {
-            command.env_remove("AGS_KEY");
-        }
-        let output = command.output().unwrap();
-        assert!(!output.status.success(), "provider {provider} must fail");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("AES-256-GCM") || stderr.contains("加密") || stderr.contains("AGS_KEY"),
-            "provider {provider} stderr: {stderr}"
-        );
-        assert!(
-            fs::read_dir(root.join("logs")).unwrap().next().is_none(),
-            "mock codex must not run for {provider}"
-        );
-        assert!(!root.join("tmp").read_dir().unwrap().flatten().any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with("ags-codex-login-")));
-        assert!(!root.join("ags-home/codex/registry.json").exists());
-    }
+fn unavailable_env_storage_fails_before_launching_codex() {
+    let dir = prepare_root("ok");
+    let root = dir.path();
+    let mut command = run_login_command(root, &["work"], None);
+    command.env("AGS_CRYPTO_PROVIDER", "env");
+    command.env_remove("AGS_KEY");
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "env without AGS_KEY must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("AGS_KEY") || stderr.contains("写入"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        fs::read_dir(root.join("logs")).unwrap().next().is_none(),
+        "mock codex must not run when env key is unavailable"
+    );
+    assert!(!root.join("tmp").read_dir().unwrap().flatten().any(|e| e
+        .file_name()
+        .to_string_lossy()
+        .starts_with("ags-codex-login-")));
+    assert!(!root.join("ags-home/codex/registry.json").exists());
+}
+
+#[test]
+fn explicit_plain_storage_saves_login_with_agsplain_frame() {
+    let dir = prepare_root("ok");
+    let root = dir.path();
+    let mut command = run_login_command(root, &["work"], None);
+    command.env("AGS_CRYPTO_PROVIDER", "plain");
+    command.env_remove("AGS_KEY");
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    let store = Store::new(root.join("ags-home/codex"));
+    let account_key = store.load_registry().unwrap().accounts[0].key.clone();
+    let ciphertext = store.read_account_ciphertext(&account_key).unwrap();
+    assert_eq!(classify_snapshot(&ciphertext), SnapshotFrame::Plaintext);
+    assert!(ciphertext.starts_with(b"AGSPLAIN"));
+    assert!(String::from_utf8_lossy(&ciphertext).contains("synthetic-refresh-token-not-real"));
 }
 
 #[test]
