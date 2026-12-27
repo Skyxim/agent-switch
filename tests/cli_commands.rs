@@ -37,7 +37,8 @@ fn cli_run_alias_and_old_sw_compatibility() {
     assert!(matches!(
         run.command,
         agent_switch::commands::Commands::Codex {
-            subcommand: agent_switch::commands::CodexCommands::Run { .. }
+            account: None,
+            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. })
         }
     ));
 
@@ -48,7 +49,8 @@ fn cli_run_alias_and_old_sw_compatibility() {
     assert!(matches!(
         alias.command,
         agent_switch::commands::Commands::Codex {
-            subcommand: agent_switch::commands::CodexCommands::Run { .. }
+            account: None,
+            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. })
         }
     ));
 
@@ -56,7 +58,8 @@ fn cli_run_alias_and_old_sw_compatibility() {
     assert!(matches!(
         old.command,
         agent_switch::commands::Commands::Codex {
-            subcommand: agent_switch::commands::CodexCommands::Switch { .. }
+            account: None,
+            subcommand: Some(agent_switch::commands::CodexCommands::Switch { .. })
         }
     ));
 }
@@ -74,10 +77,11 @@ fn cli_codex_login_parses_isolated_login_options() {
     assert!(matches!(
         command.command,
         agent_switch::commands::Commands::Codex {
-            subcommand: agent_switch::commands::CodexCommands::Login {
+            account: None,
+            subcommand: Some(agent_switch::commands::CodexCommands::Login {
                 name: Some(name),
                 device_auth: true,
-            }
+            })
         } if name == "work"
     ));
 
@@ -85,10 +89,11 @@ fn cli_codex_login_parses_isolated_login_options() {
     assert!(matches!(
         minimal.command,
         agent_switch::commands::Commands::Codex {
-            subcommand: agent_switch::commands::CodexCommands::Login {
+            account: None,
+            subcommand: Some(agent_switch::commands::CodexCommands::Login {
                 name: None,
                 device_auth: false,
-            }
+            })
         }
     ));
 }

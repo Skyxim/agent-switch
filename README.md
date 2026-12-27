@@ -81,6 +81,7 @@ ags codex add [alias]    # 保存当前 ~/.codex/auth.json 凭证
 ags codex login [alias] [--device-auth]
                          # 在隔离 CODEX_HOME 中调用官方 codex login 并导入加密保存
 ags codex ls             # 列出已保存的 Codex 账号
+ags codex <name>         # 快捷切换账号（省略 switch；支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex sw <name>      # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex run <name>     # 以指定账号运行独立 Codex 会话（不切换全局 active）
 ags codex current        # 查看当前活跃账号详情
@@ -90,7 +91,8 @@ ags codex usage          # 查看 ChatGPT 配额与用量
 # ================= Antigravity =================
 ags agy add [alias]      # 保存当前 Antigravity 凭证
 ags agy ls               # 列出已保存的 Antigravity 账号
-ags agy sw <name>        # 切换账号（支持 '-' 切回上一账号）
+ags agy <name>           # 快捷切换账号（省略 switch；支持别名、邮箱、序号，'-' 切回上一账号）
+ags agy sw <name>        # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
 ags agy current          # 查看当前活跃账号详情
 ags agy rm <name>        # 删除账号
 ags agy usage            # 通过 agy -p /usage 查看当前登录账号的用量

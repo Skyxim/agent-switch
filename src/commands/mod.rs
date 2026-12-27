@@ -10,8 +10,8 @@ pub mod run;
 pub mod update;
 pub mod usage;
 
-pub use agy::handle_agy;
-pub use codex::handle_codex;
+pub use agy::{handle_agy, handle_agy_command};
+pub use codex::{handle_codex, handle_codex_command};
 pub use crypto::handle_crypto;
 pub use export::{handle_export, ExportArgs};
 pub use import::{handle_import, ImportArgs};
@@ -163,16 +163,30 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Manage Codex (ChatGPT) accounts
+    /// Manage Codex (ChatGPT) accounts or switch directly by account query
+    ///
+    /// Examples: `ags codex work`, `ags codex 1`, `ags codex -`
+    #[command(arg_required_else_help = true, args_conflicts_with_subcommands = true)]
     Codex {
+        /// Account alias, email, 1-based index, or '-'
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+
         #[command(subcommand)]
-        subcommand: CodexCommands,
+        subcommand: Option<CodexCommands>,
     },
 
-    /// Manage Antigravity (agy) accounts
+    /// Manage Antigravity (agy) accounts or switch directly by account query
+    ///
+    /// Examples: `ags agy work`, `ags agy 1`, `ags agy -`
+    #[command(arg_required_else_help = true, args_conflicts_with_subcommands = true)]
     Agy {
+        /// Account alias, email, 1-based index, or '-'
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+
         #[command(subcommand)]
-        subcommand: AgyCommands,
+        subcommand: Option<AgyCommands>,
     },
 
     /// List saved accounts across all agents or specified agent
@@ -365,7 +379,8 @@ mod tests {
 
         match cli.command {
             Commands::Codex {
-                subcommand: CodexCommands::Run { name, codex_args },
+                account: None,
+                subcommand: Some(CodexCommands::Run { name, codex_args }),
             } => {
                 assert_eq!(name, "work");
                 assert_eq!(
@@ -396,7 +411,8 @@ mod tests {
 
         match cli.command {
             Commands::Codex {
-                subcommand: CodexCommands::Run { name, codex_args },
+                account: None,
+                subcommand: Some(CodexCommands::Run { name, codex_args }),
             } => {
                 assert_eq!(name, "work");
                 assert_eq!(
@@ -418,9 +434,119 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Commands::Codex {
-                    subcommand: CodexCommands::Switch { name }
+                    account: None,
+                    subcommand: Some(CodexCommands::Switch { name })
                 } if name == "work"
             ));
+        }
+    }
+
+    #[test]
+    fn test_agy_switch_keeps_existing_aliases_and_semantics() {
+        for command_name in ["switch", "sw"] {
+            let cli = Cli::try_parse_from(["ags", "agy", command_name, "work"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Agy {
+                    account: None,
+                    subcommand: Some(AgyCommands::Switch { name })
+                } if name == "work"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_direct_account_switch_parses_without_switch_subcommand() {
+        for (args, expected_agent, expected_account) in [
+            (vec!["ags", "codex", "work"], "codex", "work"),
+            (vec!["ags", "codex", "1"], "codex", "1"),
+            (vec!["ags", "codex", "-"], "codex", "-"),
+            (vec!["ags", "agy", "work"], "agy", "work"),
+            (vec!["ags", "agy", "1"], "agy", "1"),
+            (vec!["ags", "agy", "-"], "agy", "-"),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Commands::Codex {
+                    account,
+                    subcommand,
+                } => {
+                    assert_eq!(expected_agent, "codex");
+                    assert_eq!(account.as_deref(), Some(expected_account));
+                    assert!(subcommand.is_none());
+                }
+                Commands::Agy {
+                    account,
+                    subcommand,
+                } => {
+                    assert_eq!(expected_agent, "agy");
+                    assert_eq!(account.as_deref(), Some(expected_account));
+                    assert!(subcommand.is_none());
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_direct_account_switch_preserves_existing_subcommands() {
+        let cli = Cli::try_parse_from(["ags", "codex", "switch", "work"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Codex {
+                account: None,
+                subcommand: Some(CodexCommands::Switch { name }),
+            } if name == "work"
+        ));
+
+        let cli = Cli::try_parse_from(["ags", "agy", "sw", "work"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Agy {
+                account: None,
+                subcommand: Some(AgyCommands::Switch { name }),
+            } if name == "work"
+        ));
+    }
+
+    #[test]
+    fn test_codex_and_agy_without_arguments_show_help_and_exit_two() {
+        for agent in ["codex", "agy"] {
+            let err =
+                Cli::try_parse_from(["ags", agent]).expect_err("missing argument must show help");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            );
+            assert_eq!(err.exit_code(), 2);
+            let help = err.to_string();
+            assert!(help.contains("Commands:"));
+            assert!(help.contains("ACCOUNT"));
+        }
+    }
+
+    #[test]
+    fn test_direct_account_switch_rejects_unknown_options_during_parsing() {
+        for agent in ["codex", "agy"] {
+            let err = Cli::try_parse_from(["ags", agent, "--bogus"])
+                .expect_err("unknown option must be rejected by clap");
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("--bogus"));
+        }
+    }
+
+    #[test]
+    fn test_direct_account_switch_rejects_mixed_account_and_subcommand() {
+        for args in [
+            vec!["ags", "codex", "work", "switch", "personal"],
+            vec!["ags", "codex", "work", "list"],
+            vec!["ags", "agy", "work", "sw", "personal"],
+            vec!["ags", "agy", "work", "list"],
+        ] {
+            let err = Cli::try_parse_from(args).expect_err("account and subcommand must conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
         }
     }
 

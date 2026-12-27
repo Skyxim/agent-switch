@@ -12,6 +12,42 @@ pub async fn handle_agy(
     crypto: &dyn CryptoProvider,
     cmd: AgyCommands,
 ) -> Result<()> {
+    handle_agy_dispatch(store, crypto, cmd).await
+}
+
+/// Handle Antigravity commands, including the `ags agy <account>` shorthand.
+pub async fn handle_agy_command(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    account: Option<String>,
+    cmd: Option<AgyCommands>,
+) -> Result<()> {
+    let cmd = match resolve_agy_command(account, cmd)? {
+        Some(cmd) => cmd,
+        None => anyhow::bail!("Antigravity requires a subcommand or account query"),
+    };
+    handle_agy_dispatch(store, crypto, cmd).await
+}
+
+fn resolve_agy_command(
+    account: Option<String>,
+    cmd: Option<AgyCommands>,
+) -> Result<Option<AgyCommands>> {
+    match (account, cmd) {
+        (Some(account), None) => Ok(Some(AgyCommands::Switch { name: account })),
+        (None, Some(cmd)) => Ok(Some(cmd)),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("Antigravity account and subcommand cannot be used together")
+        }
+    }
+}
+
+async fn handle_agy_dispatch(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    cmd: AgyCommands,
+) -> Result<()> {
     let agent = AgyAgent::new();
     match cmd {
         AgyCommands::Add { name } => execute_add(&agent, store, crypto, name.as_deref()),
@@ -28,6 +64,31 @@ mod tests {
     use super::*;
     use crate::crypto::plain::PlaintextCryptoProvider;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_agy_direct_account_resolves_to_switch_without_credentials() {
+        assert!(matches!(
+            resolve_agy_command(Some("personal".to_string()), None).unwrap(),
+            Some(AgyCommands::Switch { name }) if name == "personal"
+        ));
+        assert!(matches!(
+            resolve_agy_command(
+                None,
+                Some(AgyCommands::Switch {
+                    name: "work".to_string()
+                })
+            )
+            .unwrap(),
+            Some(AgyCommands::Switch { name }) if name == "work"
+        ));
+        assert!(matches!(
+            resolve_agy_command(None, Some(AgyCommands::List)).unwrap(),
+            Some(AgyCommands::List)
+        ));
+        assert!(
+            resolve_agy_command(Some("personal".to_string()), Some(AgyCommands::List)).is_err()
+        );
+    }
 
     #[tokio::test]
     async fn test_handle_agy_dispatch() {

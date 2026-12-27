@@ -65,6 +65,63 @@ fn codex_help_distinguishes_global_switch_from_isolated_run() {
 }
 
 #[test]
+fn codex_and_agy_without_arguments_show_help_and_fail() {
+    for agent in ["codex", "agy"] {
+        let output = binary().args([agent]).output().expect("ags should start");
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Commands:"));
+        assert!(stderr.contains("ACCOUNT"));
+    }
+}
+
+#[test]
+fn codex_and_agy_reject_unknown_options_and_mixed_subcommands() {
+    for agent in ["codex", "agy"] {
+        let output = binary()
+            .args([agent, "--bogus"])
+            .output()
+            .expect("ags should start");
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--bogus"));
+    }
+
+    for args in [
+        &["codex", "work", "switch", "personal"][..],
+        &["codex", "work", "list"][..],
+        &["agy", "work", "sw", "personal"][..],
+        &["agy", "work", "list"][..],
+    ] {
+        let output = binary().args(args).output().expect("ags should start");
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn codex_and_agy_help_document_direct_account_switch() {
+    for agent in ["codex", "agy"] {
+        let output = binary()
+            .args([agent, "--help"])
+            .output()
+            .expect("ags should start");
+
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("ags {agent} work")));
+        assert!(stdout.contains("ACCOUNT"));
+        assert!(stdout.contains("alias, email, 1-based index, or '-'"));
+        assert!(stdout.contains("switch"));
+    }
+}
+
+#[test]
 fn codex_login_help_documents_official_isolated_flow() {
     let output = binary()
         .args(["codex", "login", "--help"])

@@ -14,6 +14,30 @@ pub async fn handle_codex(
     crypto: &dyn CryptoProvider,
     cmd: CodexCommands,
 ) -> Result<i32> {
+    handle_codex_dispatch(store, crypto, cmd).await
+}
+
+/// Handle Codex commands, including the `ags codex <account>` shorthand.
+pub async fn handle_codex_command(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    account: Option<String>,
+    cmd: Option<CodexCommands>,
+) -> Result<i32> {
+    let cmd = match (account, cmd) {
+        (Some(account), None) => CodexCommands::Switch { name: account },
+        (None, Some(cmd)) => cmd,
+        (None, None) => anyhow::bail!("Codex requires a subcommand or account query"),
+        (Some(_), Some(_)) => anyhow::bail!("Codex account and subcommand cannot be used together"),
+    };
+    handle_codex_dispatch(store, crypto, cmd).await
+}
+
+async fn handle_codex_dispatch(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    cmd: CodexCommands,
+) -> Result<i32> {
     let agent = CodexAgent::new();
     match cmd {
         CodexCommands::Add { name } => {

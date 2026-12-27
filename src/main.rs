@@ -1,6 +1,6 @@
 use agent_switch::commands::{
-    handle_agy, handle_codex, handle_crypto, handle_export, handle_import, handle_info,
-    handle_list, handle_update, handle_usage, Cli, Commands,
+    handle_agy_command, handle_codex_command, handle_crypto, handle_export, handle_import,
+    handle_info, handle_list, handle_update, handle_usage, Cli, Commands,
 };
 use agent_switch::config::{get_base_dir, load_global_config};
 use agent_switch::crypto::CryptoManager;
@@ -27,13 +27,19 @@ async fn run() -> Result<i32> {
     let crypto = CryptoManager::get_provider(global_config.crypto_provider.as_deref());
 
     match cli.command {
-        Commands::Codex { subcommand } => {
+        Commands::Codex {
+            account,
+            subcommand,
+        } => {
             let store = Store::new(base_dir.join("codex"));
-            handle_codex(&store, &*crypto, subcommand).await
+            handle_codex_command(&store, &*crypto, account, subcommand).await
         }
-        Commands::Agy { subcommand } => {
+        Commands::Agy {
+            account,
+            subcommand,
+        } => {
             let store = Store::new(base_dir.join("agy"));
-            handle_agy(&store, &*crypto, subcommand).await?;
+            handle_agy_command(&store, &*crypto, account, subcommand).await?;
             Ok(0)
         }
         Commands::List { agent } => {
