@@ -70,6 +70,7 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
     let bin_dir = root.join("bin");
     fs::create_dir_all(ags_home.join("codex")).unwrap();
     fs::create_dir_all(&codex_home).unwrap();
+    let expected_codex_home = fs::canonicalize(&codex_home).unwrap();
     fs::create_dir_all(&tmp_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
 
@@ -239,7 +240,12 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
     assert!(tui.contains("<-p> <team> <resume> <--last>"));
 
     for block in [coding, tui] {
-        assert!(block.contains(&format!("ENV CODEX_HOME={}", codex_home.display())));
+        assert!(
+            block.contains(&format!("ENV CODEX_HOME={}", expected_codex_home.display())),
+            "CODEX_HOME mismatch (expected canonical {}; raw {}):\n{block}",
+            expected_codex_home.display(),
+            codex_home.display()
+        );
         assert!(block.contains("ENV CODEX_CA_CERTIFICATE=/synthetic/ca-cert.pem"));
         for removed in [
             "AGS_HOME",
