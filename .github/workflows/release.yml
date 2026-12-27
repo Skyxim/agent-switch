@@ -94,7 +94,8 @@ jobs:
       - name: Load Secrets from Proton Pass
         id: tap_secrets
         if: env.HAS_PROTON_PASS_PAT == 'true'
-        uses: protonpass/load-secret-action@v1.1.0
+        # 固定到包含 dist/index.js 的上游提交；v1/v1.1.0 标签指向的提交缺少构建产物。
+        uses: protonpass/load-secret-action@e51765b8ef320ff9304a1f6523737714b67c5ddf
         env:
           PROTON_PASS_PERSONAL_ACCESS_TOKEN: ${{ secrets.PROTON_PASS_PAT }}
           HOMEBREW_TAP_TOKEN: "pass://Env/ci/HOMEBREW_TAP_TOKEN"
