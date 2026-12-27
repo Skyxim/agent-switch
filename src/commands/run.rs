@@ -18,11 +18,13 @@ pub async fn handle_codex_run(
         .into_iter()
         .map(|arg| {
             arg.into_string().map_err(|_| {
-                anyhow::anyhow!("Codex 参数不是有效的 UTF-8；为避免篡改参数已拒绝启动")
+                anyhow::anyhow!(
+                    "Codex arguments are not valid UTF-8; refusing to start to avoid mangling them"
+                )
             })
         })
         .collect::<Result<Vec<_>>>()
-        .context("解析 Codex 启动参数失败")?;
+        .context("Failed to parse Codex launch arguments")?;
 
     run_codex_isolated(store, crypto, account, &codex_args).await
 }

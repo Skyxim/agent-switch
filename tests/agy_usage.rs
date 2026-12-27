@@ -62,6 +62,6 @@ printf '%s\n' 'Gemini  5h  80%'
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("`agy -p /usage` 执行失败"));
+    assert!(stderr.contains("`agy -p /usage` failed"));
     assert!(!stderr.contains("<SECRET>"));
 }

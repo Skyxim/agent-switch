@@ -53,24 +53,24 @@ pub fn verify_provider_frame(ciphertext: &[u8], crypto: &dyn CryptoProvider) -> 
     match crypto.name() {
         "plain" => {
             if classify_snapshot(ciphertext) != SnapshotFrame::Plaintext {
-                bail!("plain 存储引擎未生成 AGSPLAIN 帧");
+                bail!("plain storage engine did not produce an AGSPLAIN frame");
             }
         }
         "system" => {
             if classify_snapshot(ciphertext) != SnapshotFrame::AesV1
                 || snapshot_aes_scheme(ciphertext) != Some(1)
             {
-                bail!("system 存储引擎未生成受支持的 AGSV1 加密帧");
+                bail!("system storage engine did not produce a supported AGSV1 encrypted frame");
             }
         }
         "env" => {
             if classify_snapshot(ciphertext) != SnapshotFrame::AesV1
                 || snapshot_aes_scheme(ciphertext) != Some(2)
             {
-                bail!("env 存储引擎未生成受支持的 AGSV1 加密帧");
+                bail!("env storage engine did not produce a supported AGSV1 encrypted frame");
             }
         }
-        other => bail!("未知的目标存储引擎：{}", other),
+        other => bail!("Unknown target storage engine: {}", other),
     }
     Ok(())
 }
@@ -81,7 +81,7 @@ pub fn probe_provider_write(crypto: &dyn CryptoProvider, plaintext: &[u8]) -> Re
     verify_provider_frame(&framed, crypto)?;
     let decrypted = crypto.decrypt(&framed)?;
     if decrypted != plaintext {
-        bail!("目标存储引擎自检失败：解密结果不一致");
+        bail!("Target storage engine self-check failed: decrypted data does not match");
     }
     Ok(())
 }

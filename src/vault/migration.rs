@@ -219,7 +219,7 @@ pub fn apply_migration_with_sources(
     let work = scan_migration(base_dir, source_system, legacy_env, target, false)?;
     if work.summary.has_issues() {
         bail!(
-            "迁移前校验失败，未写入任何数据：{}。请运行 `ags crypto migrate --preview` 查看问题。",
+            "Pre-migration validation failed; no data was written: {}. Run `ags crypto migrate --preview` to inspect the issues.",
             summarize_issues(&work.summary)
         );
     }
@@ -228,7 +228,7 @@ pub fn apply_migration_with_sources(
     let work = scan_migration(base_dir, source_system, legacy_env, target, true)?;
     if work.summary.has_issues() {
         bail!(
-            "迁移前校验失败，未写入任何数据：{}。请运行 `ags crypto migrate --preview` 查看问题。",
+            "Pre-migration validation failed; no data was written: {}. Run `ags crypto migrate --preview` to inspect the issues.",
             summarize_issues(&work.summary)
         );
     }
@@ -243,7 +243,7 @@ pub fn apply_migration_with_sources(
     {
         target.decrypt(&file.original).with_context(|| {
             format!(
-                "无法验证已存在的 {} 安全快照（可能密钥不匹配或数据损坏）",
+                "Failed to verify existing secure {} snapshot (key mismatch or corrupted data)",
                 file.agent
             )
         })?;
@@ -261,7 +261,7 @@ pub fn apply_migration_with_sources(
 
         let plaintext = match file.plaintext.as_ref() {
             Some(value) => value,
-            None => bail!("内部错误：待迁移快照缺少已校验的明文内容"),
+            None => bail!("Internal error: snapshot to migrate is missing verified plaintext"),
         };
 
         let encrypted = match target.encrypt(plaintext) {
@@ -270,7 +270,7 @@ pub fn apply_migration_with_sources(
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    error.context(format!("加密账号失败（{}）", file.agent)),
+                    error.context(format!("Failed to encrypt account ({})", file.agent)),
                 );
             }
         };
@@ -284,14 +284,14 @@ pub fn apply_migration_with_sources(
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    anyhow::anyhow!("目标引擎封装自检失败：解密结果与原始数据不一致"),
+                    anyhow::anyhow!("Target engine envelope self-check failed: decrypted data does not match original"),
                 );
             }
             Err(error) => {
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    error.context("目标引擎封装自检失败"),
+                    error.context("Target engine envelope self-check failed"),
                 );
             }
         }
@@ -300,7 +300,10 @@ pub fn apply_migration_with_sources(
             return fail_with_rollback(
                 &work.files,
                 &changed,
-                error.context(format!("写入迁移后的快照失败（{}）", file.agent)),
+                error.context(format!(
+                    "Failed to write migrated snapshot ({})",
+                    file.agent
+                )),
             );
         }
         changed.push(idx);
@@ -318,7 +321,7 @@ pub fn apply_migration_with_sources(
         let file = &work.files[*idx];
         let expected = match file.plaintext.as_ref() {
             Some(value) => value,
-            None => bail!("内部错误：迁移结果缺少校验基准"),
+            None => bail!("Internal error: migration result is missing verification baseline"),
         };
         let on_disk = match fs::read(&file.path) {
             Ok(value) => value,
@@ -326,8 +329,10 @@ pub fn apply_migration_with_sources(
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    anyhow::Error::new(error)
-                        .context(format!("重新读取迁移后的快照失败（{}）", file.agent)),
+                    anyhow::Error::new(error).context(format!(
+                        "Failed to re-read migrated snapshot ({})",
+                        file.agent
+                    )),
                 );
             }
         };
@@ -340,14 +345,14 @@ pub fn apply_migration_with_sources(
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    anyhow::anyhow!("迁移后校验失败：磁盘内容与原始数据不一致"),
+                    anyhow::anyhow!("Post-migration verification failed: on-disk content does not match original"),
                 );
             }
             Err(error) => {
                 return fail_with_rollback(
                     &work.files,
                     &changed,
-                    error.context("迁移后无法使用目标引擎解密"),
+                    error.context("Failed to decrypt with target engine after migration"),
                 );
             }
         }
@@ -365,7 +370,7 @@ pub fn apply_migration_with_sources(
 fn ensure_target_usable(target: &dyn CryptoProvider) -> Result<()> {
     let probe = b"agent-switch migration probe";
     probe_provider_write(target, probe)
-        .context("无法使用目标存储引擎写入：请检查系统凭据库、AGS_KEY 或 plain 配置")
+        .context("Cannot write with target storage engine: check system credential store, AGS_KEY, or plain configuration")
 }
 
 fn verify_target_frame(bytes: &[u8], target: &dyn CryptoProvider) -> Result<()> {
@@ -404,9 +409,9 @@ fn scan_migration(
         issues: Vec::new(),
     };
     if target.name() == "env" && !target_secure {
-        summary
-            .issues
-            .push("env 存储引擎未设置 AGS_KEY，无法迁移到该目标".to_string());
+        summary.issues.push(
+            "env storage engine has no AGS_KEY set; cannot migrate to this target".to_string(),
+        );
     }
 
     let mut files = Vec::new();
@@ -423,7 +428,7 @@ fn scan_migration(
         let registry = match store.load_registry() {
             Ok(registry) => registry,
             Err(_) => {
-                issues.insert("registry.json 损坏或无法解析".to_string());
+                issues.insert("registry.json is corrupted or cannot be parsed".to_string());
                 crate::vault::Registry::default()
             }
         };
@@ -437,14 +442,19 @@ fn scan_migration(
             account_entries.push((Some(account.key.clone()), path.clone(), true));
             if !path.exists() {
                 agent_plan.missing_snapshots += 1;
-                issues.insert("注册表登记的账号缺少快照文件".to_string());
+                issues.insert("Registry account is missing its snapshot file".to_string());
             }
         }
 
         let accounts_dir = store.accounts_dir();
         if accounts_dir.exists() {
             let mut entries = fs::read_dir(&accounts_dir)
-                .with_context(|| format!("无法读取凭据目录: {}", accounts_dir.display()))?
+                .with_context(|| {
+                    format!(
+                        "Failed to read credentials directory: {}",
+                        accounts_dir.display()
+                    )
+                })?
                 .collect::<std::io::Result<Vec<_>>>()?;
             entries.sort_by_key(|entry| entry.path());
 
@@ -469,7 +479,7 @@ fn scan_migration(
                 Ok(value) => value,
                 Err(_) => {
                     agent_plan.blocked += 1;
-                    issues.insert("凭据快照无法读取".to_string());
+                    issues.insert("Credential snapshot cannot be read".to_string());
                     continue;
                 }
             };
@@ -514,7 +524,7 @@ fn scan_migration(
                             Some(value) => value,
                             None => {
                                 agent_plan.blocked += 1;
-                                issues.insert("源快照解密未在迁移前完成，已中止写入".to_string());
+                                issues.insert("Source snapshot decryption did not complete before migration; write aborted".to_string());
                                 continue;
                             }
                         };
@@ -544,7 +554,7 @@ fn scan_migration(
                 Ok(value) => value,
                 Err(_) => {
                     agent_plan.blocked += 1;
-                    issues.insert("备份文件无法读取".to_string());
+                    issues.insert("Backup file cannot be read".to_string());
                     continue;
                 }
             };
@@ -587,7 +597,7 @@ fn scan_migration(
                             Some(value) => value,
                             None => {
                                 agent_plan.blocked += 1;
-                                issues.insert("源备份解密未在迁移前完成，已中止写入".to_string());
+                                issues.insert("Source backup decryption did not complete before migration; write aborted".to_string());
                                 continue;
                             }
                         };
@@ -604,7 +614,7 @@ fn scan_migration(
                 }
                 SnapshotClassification::Blocked(reason) => {
                     agent_plan.blocked += 1;
-                    issues.insert(format!("备份文件无法迁移（{}）", reason));
+                    issues.insert(format!("Backup file cannot be migrated ({})", reason));
                 }
             }
         }
@@ -654,7 +664,7 @@ fn classify_snapshot_for_migration(
                         return match target.decrypt(ciphertext) {
                             Ok(_) => SnapshotClassification::AlreadySecure,
                             Err(error) => SnapshotClassification::Blocked(format!(
-                                "system 加密快照无法解密（系统主密钥不匹配或数据损坏）: {error}"
+                                "system encrypted snapshot cannot be decrypted (system master key mismatch or corrupted data): {error}"
                             )),
                         };
                     }
@@ -672,7 +682,7 @@ fn classify_snapshot_for_migration(
                             plaintext: Some(plaintext),
                         },
                         Err(error) => SnapshotClassification::Blocked(format!(
-                            "system 加密快照无法解密（系统主密钥不匹配或数据损坏）: {error}"
+                            "system encrypted snapshot cannot be decrypted (system master key mismatch or corrupted data): {error}"
                         )),
                     }
                 }
@@ -687,16 +697,16 @@ fn classify_snapshot_for_migration(
                                 plaintext: Some(plaintext),
                             },
                             Err(error) => SnapshotClassification::Blocked(format!(
-                                "env 加密快照无法解密（AGS_KEY 不匹配或密文损坏）: {error}"
+                                "env encrypted snapshot cannot be decrypted (AGS_KEY mismatch or corrupted ciphertext): {error}"
                             )),
                         },
                         None => SnapshotClassification::Blocked(
-                            "env 加密快照需要原始 AGS_KEY（请通过环境变量提供）".to_string(),
+                            "env encrypted snapshot requires the original AGS_KEY (provide it via environment variable)".to_string(),
                         ),
                     }
                 }
                 _ => SnapshotClassification::Blocked(
-                    "不支持的 AGSV1 加密方案或已损坏的帧".to_string(),
+                    "Unsupported AGSV1 encryption scheme or corrupted frame".to_string(),
                 ),
             }
         }
@@ -708,7 +718,7 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
     let mut entries = fs::read_dir(dir)
-        .with_context(|| format!("无法读取备份目录: {}", dir.display()))?
+        .with_context(|| format!("Failed to read backups directory: {}", dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
@@ -737,10 +747,10 @@ fn fail_with_rollback(
     }
 
     if rollback_errors.is_empty() {
-        Err(error.context("迁移失败，已回滚已写入的快照"))
+        Err(error.context("Migration failed; written snapshots were rolled back"))
     } else {
         Err(error.context(format!(
-            "迁移失败，且回滚未完全成功（{}）；请立即使用 `ags export` 或备份恢复",
+            "Migration failed and rollback was incomplete ({}); restore immediately via `ags export` or backups",
             rollback_errors.join("; ")
         )))
     }
@@ -756,7 +766,7 @@ fn summarize_issues(plan: &MigrationPlan) -> String {
     parts.sort();
     parts.dedup();
     if parts.is_empty() {
-        "存在未解决的迁移问题".to_string()
+        "Unresolved migration issues remain".to_string()
     } else {
         parts.join("；")
     }
@@ -849,11 +859,11 @@ mod tests {
         }
 
         fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
-            bail!("synthetic OS 凭据库不可用")
+            bail!("synthetic OS credential store unavailable")
         }
 
         fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>> {
-            bail!("synthetic OS 凭据库不可用")
+            bail!("synthetic OS credential store unavailable")
         }
     }
 
@@ -945,7 +955,11 @@ mod tests {
 
         let before = read_tree(base_dir);
         let plan = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
-        assert_eq!(read_tree(base_dir), before, "预览不得写入任何文件");
+        assert_eq!(
+            read_tree(base_dir),
+            before,
+            "preview must not write any files"
+        );
         assert!(plan.target_secure);
         assert!(!plan.has_issues(), "issues: {:?}", plan.issues);
         assert_eq!(plan.total_accounts, 3);
@@ -1017,7 +1031,11 @@ mod tests {
         }));
 
         let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "预览不得访问系统凭据库");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "preview must not access system credential store"
+        );
         assert_eq!(plan.total_already_secure, 1);
         assert!(!plan.has_issues());
 
@@ -1048,7 +1066,11 @@ mod tests {
         let before = read_tree(base_dir);
         let plan = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
 
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "预览不得访问系统凭据库");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "preview must not access system credential store"
+        );
         assert_eq!(plan.total_needs_migration, 1);
         assert_eq!(plan.agents[0].legacy_encrypted, 1);
         assert!(!plan.has_issues());
@@ -1073,11 +1095,13 @@ mod tests {
         }));
         let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
 
-        assert!(error.to_string().contains("迁移前校验失败"));
+        assert!(error
+            .to_string()
+            .contains("Pre-migration validation failed"));
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
-            "阻断必须在系统密钥初始化前返回"
+            "blocking must return before system key initialization"
         );
         assert_eq!(read_tree(base_dir), before);
     }
@@ -1104,7 +1128,9 @@ mod tests {
             .any(|issue| issue.contains("AGS_KEY")));
 
         let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
-        assert!(error.to_string().contains("迁移前校验失败"));
+        assert!(error
+            .to_string()
+            .contains("Pre-migration validation failed"));
         assert_eq!(read_tree(base_dir), before);
     }
 
@@ -1148,7 +1174,9 @@ mod tests {
         let before = read_tree(base_dir);
 
         let error = apply_migration_with_providers(base_dir, &FailingProvider, None).unwrap_err();
-        assert!(error.to_string().contains("无法使用目标存储引擎写入"));
+        assert!(error
+            .to_string()
+            .contains("Cannot write with target storage engine"));
         assert!(!error
             .to_string()
             .contains("synthetic-unavailable-target-secret"));
@@ -1174,7 +1202,7 @@ mod tests {
 
         let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
         assert!(
-            format!("{:#}", error).contains("system 加密快照无法解密"),
+            format!("{:#}", error).contains("system encrypted snapshot cannot be decrypted"),
             "error: {error:#}"
         );
         assert_eq!(read_tree(base_dir), before);
@@ -1196,8 +1224,12 @@ mod tests {
         // 第 1 次加密用于目标引擎自检，第 2 次写入第一个账号，第 3 次失败并触发回滚。
         let target = FailOnNthEncryptProvider::new(3);
         let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
-        assert!(error.to_string().contains("已回滚"));
-        assert_eq!(read_tree(base_dir), before, "失败后应恢复全部原始快照");
+        assert!(error.to_string().contains("rolled back"));
+        assert_eq!(
+            read_tree(base_dir),
+            before,
+            "all original snapshots should be restored after failure"
+        );
         assert!(!fs::read_dir(store.dir())
             .unwrap()
             .flatten()
@@ -1220,7 +1252,9 @@ mod tests {
         assert_eq!(plan.total_missing_snapshots, 1);
         assert!(plan.has_issues());
         let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
-        assert!(error.to_string().contains("迁移前校验失败"));
+        assert!(error
+            .to_string()
+            .contains("Pre-migration validation failed"));
         assert_eq!(read_tree(base_dir), before);
     }
 

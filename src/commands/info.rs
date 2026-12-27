@@ -42,13 +42,13 @@ pub fn handle_info(base_dir: &Path, crypto: &dyn CryptoProvider) -> Result<()> {
     );
     if crypto.name() == "env" && !env_key_set {
         println!(
-            "Security Warning: env 模式未设置 {}，拒绝新写入；请配置密钥、改用 system，或显式选择 plain。",
+            "Security Warning: env mode has no {} set; new writes are refused. Set a key, switch to system, or explicitly select plain.",
             ENV_VAR_NAME
         );
     }
     if crypto.name() == "plain" {
         println!(
-            "Security Warning: plain 模式以未加密的 AGSPLAIN 格式保存凭据；仅适用于明确接受明文存储的场景。"
+            "Security Warning: plain mode stores credentials in unencrypted AGSPLAIN format; use only when plaintext storage is explicitly intended."
         );
     }
 
@@ -56,7 +56,7 @@ pub fn handle_info(base_dir: &Path, crypto: &dyn CryptoProvider) -> Result<()> {
         let store = agent.default_store(base_dir);
         let reg = store
             .load_registry()
-            .with_context(|| format!("无法读取 {} 账号注册表", agent.display_name()))?;
+            .with_context(|| format!("Failed to read {} account registry", agent.display_name()))?;
         let active = reg.active.as_deref().unwrap_or("-");
         let label = format!("{} Accounts:", agent.display_name());
         println!(

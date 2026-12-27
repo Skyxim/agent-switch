@@ -629,7 +629,7 @@ fn is_loopback_http_endpoint(endpoint: &str) -> bool {
 
 fn ensure_refresh_storage(crypto: &dyn CryptoProvider) -> Result<()> {
     probe_provider_write(crypto, b"agent-switch isolated refresh storage probe")
-        .context("无法使用当前凭据存储写入；请检查系统凭据库、AGS_KEY 或 plain 配置")
+        .context("Cannot write with the current credential store; check the system credential store, AGS_KEY, or plain configuration")
 }
 
 struct RefreshFileLock {
@@ -644,13 +644,23 @@ impl RefreshFileLock {
             hex::encode(&Sha256::digest(key.as_bytes())[..16])
         ));
         let file = tokio::task::spawn_blocking(move || -> Result<File> {
-            fs::create_dir_all(&lock_dir)
-                .with_context(|| format!("无法创建刷新锁目录: {}", lock_dir.display()))?;
+            fs::create_dir_all(&lock_dir).with_context(|| {
+                format!(
+                    "Failed to create refresh lock directory: {}",
+                    lock_dir.display()
+                )
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700))
-                    .with_context(|| format!("无法设置刷新锁目录权限: {}", lock_dir.display()))?;
+                fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).with_context(
+                    || {
+                        format!(
+                            "Failed to set refresh lock directory permissions: {}",
+                            lock_dir.display()
+                        )
+                    },
+                )?;
             }
             let mut options = OpenOptions::new();
             options.read(true).write(true).create(true);
@@ -660,21 +670,33 @@ impl RefreshFileLock {
                 options.mode(0o600);
                 options.custom_flags(libc::O_NOFOLLOW);
             }
-            let file = options
-                .open(&lock_path)
-                .with_context(|| format!("无法打开账号刷新锁: {}", lock_path.display()))?;
+            let file = options.open(&lock_path).with_context(|| {
+                format!(
+                    "Failed to open account refresh lock: {}",
+                    lock_path.display()
+                )
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .with_context(|| format!("无法设置刷新锁权限: {}", lock_path.display()))?;
+                    .with_context(|| {
+                        format!(
+                            "Failed to set refresh lock permissions: {}",
+                            lock_path.display()
+                        )
+                    })?;
             }
-            file.lock()
-                .with_context(|| format!("无法获取账号刷新锁: {}", lock_path.display()))?;
+            file.lock().with_context(|| {
+                format!(
+                    "Failed to acquire account refresh lock: {}",
+                    lock_path.display()
+                )
+            })?;
             Ok(file)
         })
         .await
-        .map_err(|error| anyhow!("刷新锁任务失败: {error}"))??;
+        .map_err(|error| anyhow!("Refresh lock task failed: {error}"))??;
         Ok(Self { file })
     }
 }
@@ -752,9 +774,9 @@ impl<'a> RefreshCoordinator<'a> {
         let raw = self
             .store
             .read_account(&self.account.key, self.crypto)
-            .context("无法读取待刷新账号的凭据")?;
+            .context("Failed to read credentials for the account to refresh")?;
         let stored = CredentialSnapshot::parse(&raw, Some(&self.account))
-            .context("待刷新账号的凭据格式无效，请重新登录")?;
+            .context("Credentials for the account to refresh are invalid; please log in again")?;
         self.identity.ensure_same_principal(&stored.identity)?;
 
         if stored.access_token != observed_access_token {
@@ -764,7 +786,7 @@ impl<'a> RefreshCoordinator<'a> {
         }
 
         ensure_refresh_storage(self.crypto)
-            .context("刷新令牌前无法确认凭据存储可写；未发送 refresh token")?;
+            .context("Could not confirm credential storage is writable before token refresh; refresh token was not sent")?;
         let refresh_token = stored.refresh_token.clone().ok_or_else(|| {
             anyhow!(
                 "saved Codex account has no refresh token; re-login required with `ags codex add`"
@@ -784,26 +806,31 @@ impl<'a> RefreshCoordinator<'a> {
             .store
             .write_account(&self.account.key, &raw_next, self.crypto)
         {
-            return Err(error.context("刷新后的令牌无法写入凭据存储；请重新登录并再次添加该账号"));
+            return Err(error.context("Refreshed tokens could not be written to credential storage; please log in again and re-add the account"));
         }
         let on_disk_ciphertext = self
             .store
             .read_account_ciphertext(&self.account.key)
-            .context("刷新后的令牌写入后无法读取凭据帧；请重新登录")?;
-        verify_provider_frame(&on_disk_ciphertext, self.crypto)
-            .context("刷新后的令牌帧与当前存储引擎不匹配；请重新登录")?;
+            .context(
+            "Could not read credential frame after writing refreshed tokens; please log in again",
+        )?;
+        verify_provider_frame(&on_disk_ciphertext, self.crypto).context(
+            "Refreshed token frame does not match the current storage engine; please log in again",
+        )?;
         let on_disk = self
             .store
             .read_account(&self.account.key, self.crypto)
-            .context("刷新后的令牌写入后校验失败；请重新登录")?;
-        let on_disk_snapshot = CredentialSnapshot::parse(&on_disk, Some(&self.account))
-            .context("刷新后的令牌写入后格式校验失败；请重新登录")?;
-        let expected_raw: Value =
-            serde_json::from_slice(&raw_next).context("刷新后的凭据基准序列化失败；请重新登录")?;
-        let actual_raw: Value =
-            serde_json::from_slice(&on_disk).context("刷新后的凭据落盘格式校验失败；请重新登录")?;
+            .context("Verification after writing refreshed tokens failed; please log in again")?;
+        let on_disk_snapshot = CredentialSnapshot::parse(&on_disk, Some(&self.account)).context(
+            "Format verification after writing refreshed tokens failed; please log in again",
+        )?;
+        let expected_raw: Value = serde_json::from_slice(&raw_next)
+            .context("Failed to serialize refreshed credential baseline; please log in again")?;
+        let actual_raw: Value = serde_json::from_slice(&on_disk).context(
+            "Failed to verify on-disk format of refreshed credentials; please log in again",
+        )?;
         if actual_raw != expected_raw || on_disk_snapshot.access_token != next.access_token {
-            bail!("刷新后的令牌写入后校验不一致；请重新登录");
+            bail!("Verification after writing refreshed tokens did not match; please log in again");
         }
         let mut state = self.state.lock().await;
         *state = next;
@@ -842,7 +869,7 @@ async fn request_oauth_refresh(
     }
     let client = builder
         .build()
-        .map_err(|_| anyhow!("无法初始化令牌刷新 HTTP 客户端"))?;
+        .map_err(|_| anyhow!("Failed to initialize token refresh HTTP client"))?;
     // ChatGPT 刷新令牌端点使用 JSON（与 OAuth 授权码/gateway 的 form 编码不同）。
     let body = json!({
         "grant_type": "refresh_token",
@@ -856,14 +883,14 @@ async fn request_oauth_refresh(
         .json(&body)
         .send()
         .await
-        .map_err(|_| anyhow!("令牌刷新请求失败（网络或超时）"))?;
+        .map_err(|_| anyhow!("Token refresh request failed (network or timeout)"))?;
     let status = response.status();
     if !status.is_success() {
         if matches!(status.as_u16(), 400 | 401) {
-            bail!("refresh token 已失效或被撤销，请重新登录（ags codex add）");
+            bail!("refresh token is expired or revoked; please log in again (`ags codex add`)");
         }
         bail!(
-            "令牌刷新端点返回 HTTP {}，请稍后重试或重新登录",
+            "Token refresh endpoint returned HTTP {}; retry later or log in again",
             status.as_u16()
         );
     }
@@ -871,34 +898,34 @@ async fn request_oauth_refresh(
         .content_length()
         .is_some_and(|len| len > MAX_REFRESH_RESPONSE_BYTES as u64)
     {
-        bail!("令牌刷新响应过大，已拒绝");
+        bail!("Token refresh response is too large; rejected");
     }
     let mut response = response;
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow!("读取令牌刷新响应失败"))?
+        .map_err(|_| anyhow!("Failed to read token refresh response"))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_REFRESH_RESPONSE_BYTES {
-            bail!("令牌刷新响应过大，已拒绝");
+            bail!("Token refresh response is too large; rejected");
         }
         body.extend_from_slice(&chunk);
     }
-    let parsed: OAuthRefreshResponse =
-        serde_json::from_slice(&body).map_err(|_| anyhow!("令牌刷新响应格式无效，请重新登录"))?;
+    let parsed: OAuthRefreshResponse = serde_json::from_slice(&body)
+        .map_err(|_| anyhow!("Invalid token refresh response format; please log in again"))?;
 
     if let Some(token_type) = parsed.token_type.as_deref() {
         if !token_type.eq_ignore_ascii_case("bearer") {
-            bail!("令牌刷新响应返回了不支持的 token 类型");
+            bail!("Token refresh response returned an unsupported token type");
         }
     }
     if parsed.expires_in == Some(0) {
-        bail!("令牌刷新响应返回了无效的生命周期，请重新登录");
+        bail!("Token refresh response returned an invalid lifetime; please log in again");
     }
     if let Some(access) = parsed.access_token.as_deref() {
         if access.trim() == previous_access_token {
-            bail!("令牌刷新响应未返回新的 access token，请重新登录");
+            bail!("Token refresh response did not return a new access token; please log in again");
         }
     }
     Ok(parsed)
@@ -910,7 +937,7 @@ fn build_refreshed_snapshot(
     response: OAuthRefreshResponse,
 ) -> Result<(CredentialSnapshot, Vec<u8>)> {
     let access_token = validate_token_text(response.access_token.as_deref(), "access_token")
-        .context("令牌刷新响应缺少 access token")?;
+        .context("Token refresh response is missing access_token")?;
     let refresh_token = response
         .refresh_token
         .as_deref()
@@ -941,7 +968,7 @@ fn build_refreshed_snapshot(
         })?;
     }
     if access_token == current.access_token {
-        bail!("令牌刷新未产生新的 access token，请重新登录");
+        bail!("Token refresh did not produce a new access token; please log in again");
     }
 
     let mut raw = current.raw.clone();
@@ -966,20 +993,21 @@ fn build_refreshed_snapshot(
     }
     if let Some(existing_account_id) = tokens.get("account_id").and_then(Value::as_str) {
         if !existing_account_id.is_empty() && existing_account_id != current.identity.account_id {
-            bail!("saved Codex token account_id 与身份不一致；请重新登录");
+            bail!("Saved Codex token account_id does not match identity; please log in again");
         }
     } else {
         tokens.insert("account_id".to_string(), json!(current.identity.account_id));
     }
     if let Some(existing_owner) = tokens.get("login_owner_id").and_then(Value::as_str) {
         if !existing_owner.is_empty() && existing_owner != current.identity.user_id {
-            bail!("saved Codex token login_owner_id 与身份不一致；请重新登录");
+            bail!("Saved Codex token login_owner_id does not match identity; please log in again");
         }
     }
 
-    let raw_next = serde_json::to_vec(&raw).map_err(|_| anyhow!("序列化刷新后的凭据失败"))?;
+    let raw_next = serde_json::to_vec(&raw)
+        .map_err(|_| anyhow!("Failed to serialize refreshed credentials"))?;
     let mut next = CredentialSnapshot::parse(&raw_next, Some(account))
-        .context("刷新后的凭据格式校验失败，请重新登录")?;
+        .context("Refreshed credential format verification failed; please log in again")?;
     current.identity.ensure_same_principal(&next.identity)?;
     if next.identity.plan_type.is_none() {
         next.identity.plan_type = current.identity.plan_type.clone();
@@ -988,7 +1016,7 @@ fn build_refreshed_snapshot(
         next.identity.email = current.identity.email.clone();
     }
     if next.access_token != access_token {
-        bail!("刷新后的凭据校验不一致，请重新登录");
+        bail!("Refreshed credential verification did not match; please log in again");
     }
     Ok((next, raw_next))
 }
@@ -1233,7 +1261,7 @@ impl Rpc {
         };
         let Some(status) = child
             .try_wait()
-            .context("无法检查 Codex app-server 运行状态")?
+            .context("Failed to check Codex app-server running state")?
         else {
             return Ok(None);
         };
@@ -1350,18 +1378,27 @@ impl PrivateSocket {
                 }
             }
         };
-        fs::create_dir_all(&base)
-            .with_context(|| format!("无法创建本地 IPC 临时目录: {}", base.display()))?;
+        fs::create_dir_all(&base).with_context(|| {
+            format!(
+                "Failed to create local IPC temp directory: {}",
+                base.display()
+            )
+        })?;
         let dir = tempfile::Builder::new()
             .prefix("ags-cx-")
             .tempdir_in(&base)
-            .with_context(|| format!("无法创建隔离 IPC 目录: {}", base.display()))?;
+            .with_context(|| {
+                format!(
+                    "Failed to create isolated IPC directory: {}",
+                    base.display()
+                )
+            })?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
-            .context("无法设置隔离 IPC 目录权限")?;
+            .context("Failed to set isolated IPC directory permissions")?;
         let path = dir.path().join("s");
         if path.as_os_str().as_encoded_bytes().len() >= 104 {
             bail!(
-                "本地 Unix socket 路径过长（需小于 104 字节）：{}",
+                "Local Unix socket path is too long (must be under 104 bytes): {}",
                 path.display()
             );
         }
@@ -1462,7 +1499,7 @@ async fn handle_refresh_request(
     let id = request_id(&frame)?;
     let result = timeout(REFRESH_DEADLINE, coordinator.refresh(&frame["params"]))
         .await
-        .map_err(|_| anyhow!("令牌刷新超时；请重新登录并重新添加该账号"))
+        .map_err(|_| anyhow!("Token refresh timed out; please log in again and re-add the account"))
         .and_then(|result| result);
     match result {
         Ok(result) => {
@@ -1477,7 +1514,9 @@ async fn handle_refresh_request(
                     "token refresh failed; re-login required with `ags codex add`",
                 ))
                 .await;
-            Err(error.context("Codex 刷新凭据失败，请重新登录并重新添加该账号"))
+            Err(error.context(
+                "Codex credential refresh failed; please log in again and re-add the account",
+            ))
         }
     }
 }
@@ -1593,7 +1632,7 @@ async fn run_bridge(
                 ),
             )
             .await;
-            return Err(error.context("隔离 Codex 会话初始化失败"));
+            return Err(error.context("Failed to initialize isolated Codex session"));
         }
     };
     write_ui(&mut socket, json!({"id": initialize_id, "result": result})).await?;
@@ -1614,13 +1653,13 @@ async fn wait_or_kill_tui(tui: &mut Child, force_kill: bool) -> Result<i32> {
     }
     match timeout(SHUTDOWN_TIMEOUT, tui.wait()).await {
         Ok(Ok(status)) => Ok(status.code().unwrap_or(1)),
-        Ok(Err(error)) => Err(anyhow!("等待 Codex TUI 退出失败: {error}")),
+        Ok(Err(error)) => Err(anyhow!("Failed to wait for Codex TUI exit: {error}")),
         Err(_) => {
             let _ = tui.kill().await;
             let status = timeout(SHUTDOWN_TIMEOUT, tui.wait())
                 .await
-                .map_err(|_| anyhow!("Codex TUI 退出清理超时"))?
-                .map_err(|error| anyhow!("等待 Codex TUI 退出失败: {error}"))?;
+                .map_err(|_| anyhow!("Timed out cleaning up Codex TUI exit"))?
+                .map_err(|error| anyhow!("Failed to wait for Codex TUI exit: {error}"))?;
             Ok(status.code().unwrap_or(1))
         }
     }
@@ -1637,7 +1676,7 @@ async fn run_isolated_bridge(
     let private_socket = PrivateSocket::create(options.socket_parent.as_deref())?;
     let listener = tokio::net::UnixListener::bind(&private_socket.path).with_context(|| {
         format!(
-            "无法创建 Codex 独立会话 Unix socket: {}",
+            "Failed to create Unix socket for isolated Codex session: {}",
             private_socket.path.display()
         )
     })?;
@@ -1645,7 +1684,7 @@ async fn run_isolated_bridge(
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&private_socket.path, fs::Permissions::from_mode(0o600))
-            .context("无法设置隔离 Unix socket 权限")?;
+            .context("Failed to set isolated Unix socket permissions")?;
     }
 
     let mut coding = Rpc::spawn(build_coding_command(options))?;
@@ -1668,14 +1707,14 @@ async fn run_isolated_bridge(
             let _ = wait_or_kill_tui(&mut tui, true).await;
             let _ = coding.shutdown().await;
             return Err(anyhow!(
-                "Codex app-server 在 TUI 连接到隔离会话前退出（{status}）"
+                "Codex app-server exited before the TUI connected to the isolated session ({status})"
             ));
         }
         match tui.try_wait() {
             Ok(Some(status)) => {
                 let _ = coding.shutdown().await;
                 return Err(anyhow!(
-                    "Codex TUI 在连接隔离会话前退出（{}）",
+                    "Codex TUI exited before connecting to the isolated session ({})",
                     status
                         .code()
                         .map_or_else(|| status.to_string(), |code| format!("exit code {code}"))
@@ -1685,12 +1724,14 @@ async fn run_isolated_bridge(
             Err(error) => {
                 let _ = wait_or_kill_tui(&mut tui, true).await;
                 let _ = coding.shutdown().await;
-                return Err(anyhow!("无法检查 Codex TUI 运行状态: {error}"));
+                return Err(anyhow!("Failed to check Codex TUI running state: {error}"));
             }
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            break Err(anyhow!("Codex TUI 未在限定时间内连接隔离会话"));
+            break Err(anyhow!(
+                "Codex TUI did not connect to the isolated session within the time limit"
+            ));
         }
         let wait = (deadline - now).min(Duration::from_millis(100));
         match timeout(wait, listener.accept()).await {
@@ -1725,12 +1766,12 @@ async fn run_isolated_bridge(
         Ok(Err(_)) => {
             let _ = wait_or_kill_tui(&mut tui, true).await;
             let _ = coding.shutdown().await;
-            return Err(anyhow!("Codex TUI IPC WebSocket 握手失败"));
+            return Err(anyhow!("Codex TUI IPC WebSocket handshake failed"));
         }
         Err(_) => {
             let _ = wait_or_kill_tui(&mut tui, true).await;
             let _ = coding.shutdown().await;
-            return Err(anyhow!("Codex TUI IPC WebSocket 握手超时"));
+            return Err(anyhow!("Codex TUI IPC WebSocket handshake timed out"));
         }
     };
 
@@ -1755,7 +1796,7 @@ async fn run_isolated_bridge(
     _codex_version: (u64, u64, u64),
 ) -> Result<i32> {
     bail!(
-        "Codex 独立账号运行当前需要 Unix 域套接字（macOS/Linux）；Windows 尚未验证，不会回退到明文或全局切换"
+        "Running Codex with an isolated account currently requires Unix domain sockets (macOS/Linux); Windows is not yet verified and will not fall back to plaintext or a global switch"
     )
 }
 
@@ -2666,7 +2707,7 @@ mod tests {
         assert_eq!(
             requests.load(Ordering::SeqCst),
             1,
-            "并发刷新只能向端点发送一次"
+            "Concurrent refresh must send only one request to the endpoint"
         );
 
         let final_ciphertext = store.read_account_ciphertext(&account.key).unwrap();
@@ -2827,7 +2868,10 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         let message = format!("{error:#}");
-        assert!(message.contains("重新登录"), "unexpected error: {message}");
+        assert!(
+            message.contains("log in again"),
+            "unexpected error: {message}"
+        );
         assert!(!message.contains(refresh));
         assert!(!message.contains(&access));
         assert_eq!(store.read_account_ciphertext(&account.key).unwrap(), before);

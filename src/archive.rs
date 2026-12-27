@@ -106,16 +106,16 @@ impl RecoveryBundle {
 
     pub fn get_file(&self, relative_path: &str) -> Option<Result<Vec<u8>>> {
         self.files.get(relative_path).map(|encoded| {
-            BASE64_STANDARD
-                .decode(encoded)
-                .map_err(|error| anyhow::anyhow!("恢复包文件 Base64 解码失败: {}", error))
+            BASE64_STANDARD.decode(encoded).map_err(|error| {
+                anyhow::anyhow!("Failed to Base64-decode recovery bundle file: {}", error)
+            })
         })
     }
 
     fn validate(&self) -> Result<()> {
         if self.format_version != 1 {
             bail!(
-                "不支持的恢复包格式版本: {}（当前支持: 1）",
+                "Unsupported recovery bundle format version: {} (currently supported: 1)",
                 self.format_version
             );
         }
@@ -124,10 +124,10 @@ impl RecoveryBundle {
             || self.agent == ".."
             || self.agent.contains(['/', '\\', '\0'])
         {
-            bail!("恢复包中的 agent 标识无效");
+            bail!("Invalid agent identifier in recovery bundle");
         }
         if self.files.is_empty() {
-            bail!("恢复包不包含可恢复文件");
+            bail!("Recovery bundle contains no restorable files");
         }
         for relative_path in self.files.keys() {
             validate_recovery_relative_path(relative_path)?;
@@ -136,7 +136,10 @@ impl RecoveryBundle {
                 && !relative_path.starts_with("backups/")
                 && !relative_path.starts_with("other/")
             {
-                bail!("恢复包包含不受支持的顶层路径: {}", relative_path);
+                bail!(
+                    "Recovery bundle contains unsupported top-level path: {}",
+                    relative_path
+                );
             }
         }
         Ok(())
@@ -145,17 +148,17 @@ impl RecoveryBundle {
 
 fn validate_recovery_relative_path(path: &str) -> Result<()> {
     if path.is_empty() || path.contains('\0') || path.contains('\\') {
-        bail!("恢复包包含无效文件路径");
+        bail!("Recovery bundle contains an invalid file path");
     }
     if path.starts_with('/') || path.contains(':') {
-        bail!("恢复包拒绝绝对路径或带盘符的文件路径");
+        bail!("Recovery bundle rejects absolute or drive-prefixed paths");
     }
     let path = Path::new(path);
     if path
         .components()
         .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        bail!("恢复包拒绝包含 .. 或非普通组件的文件路径");
+        bail!("Recovery bundle rejects paths containing .. or non-normal components");
     }
     Ok(())
 }
@@ -178,20 +181,24 @@ fn validate_recovery_bundle(
     let registry_bytes = bundle
         .get_file("registry.json")
         .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("恢复包缺少 registry.json，无法确认恢复后的账号集合"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Recovery bundle is missing registry.json; cannot confirm restored account set"
+            )
+        })?;
     let registry: Registry = serde_json::from_slice(&registry_bytes)
-        .context("恢复包中的 registry.json 不是有效注册表")?;
+        .context("registry.json in recovery bundle is not a valid registry")?;
     if registry.version != crate::vault::REGISTRY_VERSION {
-        bail!("恢复包中的注册表版本不受支持");
+        bail!("Registry version in recovery bundle is unsupported");
     }
     let mut expected_account_ids = std::collections::BTreeSet::new();
     for account in &registry.accounts {
         if account.key.is_empty() || account.key.contains(['\0', '\r', '\n']) {
-            bail!("恢复包中的注册表包含无效账号 key");
+            bail!("Registry in recovery bundle contains an invalid account key");
         }
         let file_id = recovery_file_id_for_key(&account.key);
         if !expected_account_ids.insert(file_id) {
-            bail!("恢复包中的注册表存在重复账号快照映射");
+            bail!("Registry in recovery bundle has duplicate account snapshot mappings");
         }
     }
     for key in [registry.active.as_deref(), registry.previous.as_deref()]
@@ -199,7 +206,7 @@ fn validate_recovery_bundle(
         .flatten()
     {
         if !registry.accounts.iter().any(|account| account.key == key) {
-            bail!("恢复包中的注册表 active/previous 指向不存在的账号");
+            bail!("Registry active/previous in recovery bundle point to non-existent accounts");
         }
     }
 
@@ -212,22 +219,34 @@ fn validate_recovery_bundle(
         if relative.starts_with("backups/") || relative.starts_with("other/") {
             continue;
         }
-        let file_id = recovery_snapshot_file_id(relative)
-            .ok_or_else(|| anyhow::anyhow!("恢复包包含不受支持的文件路径: {}", relative))?;
+        let file_id = recovery_snapshot_file_id(relative).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Recovery bundle contains unsupported file path: {}",
+                relative
+            )
+        })?;
         if !seen_ids.insert(file_id.clone()) {
-            bail!("恢复包包含重复账号快照: {}", relative);
+            bail!(
+                "Recovery bundle contains duplicate account snapshot: {}",
+                relative
+            );
         }
         let bytes = bundle
             .get_file(relative)
-            .ok_or_else(|| anyhow::anyhow!("恢复包缺少文件 {}", relative))?
-            .with_context(|| format!("恢复包文件 Base64 解码失败（{}）", relative))?;
+            .ok_or_else(|| anyhow::anyhow!("Recovery bundle is missing file {}", relative))?
+            .with_context(|| {
+                format!(
+                    "Failed to Base64-decode recovery bundle file ({})",
+                    relative
+                )
+            })?;
         snapshots.push((file_id, bytes));
     }
     if snapshots.is_empty() {
-        bail!("恢复包没有可安全恢复的账号快照");
+        bail!("Recovery bundle has no account snapshots that can be safely restored");
     }
     if seen_ids != expected_account_ids {
-        bail!("恢复包的账号快照集合与 registry.json 不一致");
+        bail!("Recovery bundle account snapshots do not match registry.json");
     }
 
     Ok(ValidatedRecoveryBundle {
@@ -239,36 +258,51 @@ fn validate_recovery_bundle(
 fn validate_recovery_target_safety(base_dir: &Path, agent_dir: &Path, store: &Store) -> Result<()> {
     use std::path::Component;
 
-    let relative = agent_dir
-        .strip_prefix(base_dir)
-        .with_context(|| format!("恢复目标目录不在 AGS_HOME 内: {}", agent_dir.display()))?;
+    let relative = agent_dir.strip_prefix(base_dir).with_context(|| {
+        format!(
+            "Recovery target directory is outside AGS_HOME: {}",
+            agent_dir.display()
+        )
+    })?;
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
     {
-        bail!("恢复目标目录路径无效");
+        bail!("Invalid recovery target directory path");
     }
 
     let mut current = base_dir.to_path_buf();
     if current.exists() && fs::symlink_metadata(&current)?.file_type().is_symlink() {
-        bail!("恢复目标根目录不能是符号链接: {}", current.display());
+        bail!(
+            "Recovery target root directory cannot be a symlink: {}",
+            current.display()
+        );
     }
     for component in relative.components() {
         let Component::Normal(part) = component else {
-            bail!("恢复目标目录路径无效");
+            bail!("Invalid recovery target directory path");
         };
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
-                    bail!("恢复目标路径不能包含符号链接: {}", current.display());
+                    bail!(
+                        "Recovery target path cannot contain symlinks: {}",
+                        current.display()
+                    );
                 }
                 if current == agent_dir {
                     if !metadata.is_dir() {
-                        bail!("恢复目标路径不是目录: {}", current.display());
+                        bail!(
+                            "Recovery target path is not a directory: {}",
+                            current.display()
+                        );
                     }
                 } else if !metadata.is_dir() && metadata.is_file() {
-                    bail!("恢复目标路径的父级不是目录: {}", current.display());
+                    bail!(
+                        "Parent of recovery target path is not a directory: {}",
+                        current.display()
+                    );
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -283,10 +317,13 @@ fn validate_recovery_target_safety(base_dir: &Path, agent_dir: &Path, store: &St
     ] {
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("恢复目标不能是符号链接: {}", path.display())
+                bail!("Recovery target cannot be a symlink: {}", path.display())
             }
             Ok(metadata) if path == store.accounts_dir() && !metadata.is_dir() => {
-                bail!("恢复目标 accounts 路径不是目录: {}", path.display())
+                bail!(
+                    "Recovery target accounts path is not a directory: {}",
+                    path.display()
+                )
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -320,7 +357,7 @@ impl AppArchiveData {
         self.accounts.get(key).map(|b64| {
             BASE64_STANDARD
                 .decode(b64)
-                .map_err(|e| anyhow::anyhow!("Base64 解码失败: {}", e))
+                .map_err(|e| anyhow::anyhow!("Base64 decoding failed: {}", e))
         })
     }
 }
@@ -400,21 +437,21 @@ fn encrypt_container(
     let mut salt = [0u8; SALT_LEN];
     OsRng
         .try_fill_bytes(&mut salt)
-        .map_err(|e| anyhow::anyhow!("OS 安全随机源不可用: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("OS secure random source unavailable: {}", e))?;
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng
         .try_fill_bytes(&mut nonce_bytes)
-        .map_err(|e| anyhow::anyhow!("OS 安全随机源不可用: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("OS secure random source unavailable: {}", e))?;
 
     let key = derive_key(password, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| anyhow::anyhow!("初始化 AES-256-GCM 加密器失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to initialize AES-256-GCM encryptor: {}", e))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
         .encrypt(nonce, plaintext)
-        .map_err(|e| anyhow::anyhow!("AES-256-GCM 加密失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("AES-256-GCM encryption failed: {}", e))?;
 
     let mut output = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     output.extend_from_slice(magic);
@@ -434,18 +471,18 @@ fn decrypt_container(
     label: &str,
 ) -> Result<Vec<u8>> {
     if data.len() < HEADER_LEN {
-        bail!("无效的{}：数据长度过短", label);
+        bail!("Invalid {}: data too short", label);
     }
 
     if &data[..7] != magic {
-        bail!("无效的{}：文件头魔数不匹配", label);
+        bail!("Invalid {}: header magic mismatch", label);
     }
 
     let actual_version = data[7];
     if actual_version != version {
-        let short_label = label.strip_suffix("文件").unwrap_or(label);
+        let short_label = label.strip_suffix(" file").unwrap_or(label);
         bail!(
-            "不支持的{}版本: 0x{:02x}（当前支持: 0x{:02x}）",
+            "Unsupported {} version: 0x{:02x} (currently supported: 0x{:02x})",
             short_label,
             actual_version,
             version
@@ -454,7 +491,7 @@ fn decrypt_container(
 
     // AES-GCM tag 长度为 16 字节，总密文长度至少应包含 tag
     if data.len() < HEADER_LEN + 16 {
-        bail!("密码错误或{}已损坏", label);
+        bail!("Incorrect password or {} is corrupted", label);
     }
 
     let mut salt = [0u8; SALT_LEN];
@@ -465,12 +502,12 @@ fn decrypt_container(
 
     let key = derive_key(password, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| anyhow::anyhow!("初始化 AES-256-GCM 解密器失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to initialize AES-256-GCM decryptor: {}", e))?;
     let nonce = Nonce::from_slice(nonce_bytes);
 
     let decrypted = cipher
         .decrypt(nonce, ciphertext)
-        .map_err(|_| anyhow::anyhow!("密码错误或{}已损坏", label))?;
+        .map_err(|_| anyhow::anyhow!("Incorrect password or {} is corrupted", label))?;
 
     Ok(decrypted)
 }
@@ -478,16 +515,22 @@ fn decrypt_container(
 /// 将 `ExportArchive` 数据打包并使用密码进行 AES-256-GCM 加密，封装为 `AGSEXP1` 格式二进制
 pub fn encrypt_archive(archive: &ExportArchive, password: &str) -> Result<Vec<u8>> {
     let json_bytes = serde_json::to_vec(archive)
-        .map_err(|e| anyhow::anyhow!("归档数据序列化为 JSON 失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to serialize archive data to JSON: {}", e))?;
     encrypt_container(ARCHIVE_MAGIC, ARCHIVE_VERSION, &json_bytes, password)
 }
 
 /// 校验 `AGSEXP1` 格式二进制文件，使用密码解密并解析出 `ExportArchive`
 pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
-    let decrypted = decrypt_container(ARCHIVE_MAGIC, ARCHIVE_VERSION, data, password, "备份文件")?;
+    let decrypted = decrypt_container(
+        ARCHIVE_MAGIC,
+        ARCHIVE_VERSION,
+        data,
+        password,
+        "backup file",
+    )?;
 
     let archive: ExportArchive = serde_json::from_slice(&decrypted)
-        .map_err(|e| anyhow::anyhow!("备份数据解析失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to parse backup data: {}", e))?;
 
     Ok(archive)
 }
@@ -495,15 +538,21 @@ pub fn decrypt_archive(data: &[u8], password: &str) -> Result<ExportArchive> {
 /// 将不兼容旧数据恢复包使用独立密码加密为 `AGSREC1` 格式。
 pub fn encrypt_recovery_bundle(bundle: &RecoveryBundle, password: &str) -> Result<Vec<u8>> {
     let json_bytes = serde_json::to_vec(bundle)
-        .map_err(|e| anyhow::anyhow!("恢复包序列化为 JSON 失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to serialize recovery bundle to JSON: {}", e))?;
     encrypt_container(RECOVERY_MAGIC, RECOVERY_VERSION, &json_bytes, password)
 }
 
 /// 使用密码解密 `AGSREC1` 恢复包。
 pub fn decrypt_recovery_bundle(data: &[u8], password: &str) -> Result<RecoveryBundle> {
-    let decrypted = decrypt_container(RECOVERY_MAGIC, RECOVERY_VERSION, data, password, "恢复包")?;
+    let decrypted = decrypt_container(
+        RECOVERY_MAGIC,
+        RECOVERY_VERSION,
+        data,
+        password,
+        "recovery bundle",
+    )?;
     let bundle: RecoveryBundle = serde_json::from_slice(&decrypted)
-        .map_err(|e| anyhow::anyhow!("恢复包数据解析失败: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to parse recovery bundle data: {}", e))?;
     Ok(bundle)
 }
 
@@ -630,7 +679,8 @@ pub fn check_agent_compatibility(
             if let Ok(entries) = fs::read_dir(&accounts_dir) {
                 if entries.flatten().next().is_some() {
                     return CompatibilityStatus::Incompatible(
-                        "存在凭据快照文件但缺少有效注册表 registry.json".to_string(),
+                        "Credential snapshot files exist but valid registry.json is missing"
+                            .to_string(),
                     );
                 }
             }
@@ -640,7 +690,9 @@ pub fn check_agent_compatibility(
 
     let reg = match store.load_registry() {
         Ok(r) => r,
-        Err(e) => return CompatibilityStatus::Incompatible(format!("注册表解析损坏: {}", e)),
+        Err(e) => {
+            return CompatibilityStatus::Incompatible(format!("Registry is corrupted: {}", e))
+        }
     };
 
     let mut expected_snapshots = std::collections::BTreeSet::new();
@@ -652,27 +704,27 @@ pub fn check_agent_compatibility(
                 Ok(bytes) => {
                     if matches!(classify_snapshot(&bytes), SnapshotFrame::Unframed) {
                         return CompatibilityStatus::Incompatible(format!(
-                            "账号 '{}' 仍是无帧头旧格式，请先运行 `ags crypto migrate --preview` 迁移，或使用 --clean 清理",
+                            "Account '{}' is still in legacy unframed format; run `ags crypto migrate --preview` first, or use --clean to clean it",
                             acc.key
                         ));
                     }
                 }
                 Err(e) => {
                     return CompatibilityStatus::Incompatible(format!(
-                        "无法读取账号 '{}' 凭据快照: {}",
+                        "Failed to read credential snapshot for account '{}': {}",
                         acc.key, e
                     ));
                 }
             }
             if let Err(e) = store.read_account(&acc.key, crypto) {
                 return CompatibilityStatus::Incompatible(format!(
-                    "账号 '{}' 凭据无法使用当前本地密钥或引擎解密: {}",
+                    "Credentials for account '{}' cannot be decrypted with the current local key or engine: {}",
                     acc.key, e
                 ));
             }
         } else {
             return CompatibilityStatus::Incompatible(format!(
-                "账号 '{}' 登记在注册表中，但凭据快照文件缺失",
+                "Account '{}' is registered but its credential snapshot file is missing",
                 acc.key
             ));
         }
@@ -689,27 +741,33 @@ pub fn check_agent_compatibility(
                         .unwrap_or(false);
                     if is_file && !expected_snapshots.contains(&entry.path()) {
                         return CompatibilityStatus::Incompatible(
-                            "凭据目录中存在未登记的孤立快照文件，无法确认其来源和密钥".to_string(),
+                            "Unregistered orphan snapshot files exist in the credentials directory; their origin and key cannot be confirmed".to_string(),
                         );
                     }
                 }
             }
             Err(e) => {
-                return CompatibilityStatus::Incompatible(format!("无法读取凭据目录: {}", e));
+                return CompatibilityStatus::Incompatible(format!(
+                    "Failed to read credentials directory: {}",
+                    e
+                ));
             }
         }
     }
 
     let mut backup_files = Vec::new();
     if let Err(e) = collect_files_recursive(&store.backups_dir(), &mut backup_files) {
-        return CompatibilityStatus::Incompatible(format!("无法检查备份目录: {}", e));
+        return CompatibilityStatus::Incompatible(format!(
+            "Failed to inspect backups directory: {}",
+            e
+        ));
     }
     for path in backup_files {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return CompatibilityStatus::Incompatible(format!(
-                    "无法读取备份文件 {}: {}",
+                    "Failed to read backup file {}: {}",
                     path.display(),
                     e
                 ));
@@ -720,7 +778,7 @@ pub fn check_agent_compatibility(
         }
         if matches!(classify_snapshot(&bytes), SnapshotFrame::Unframed) {
             return CompatibilityStatus::Incompatible(format!(
-                "备份目录存在无帧头旧文件 {}，请先运行 `ags crypto migrate --preview`，或使用 --clean 将其纳入加密恢复包后清理",
+                "Backups directory contains legacy unframed file {}; run `ags crypto migrate --preview` first, or use --clean to include it in an encrypted recovery bundle and clean it",
                 path.display()
             ));
         }
@@ -776,7 +834,7 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
     let mut entries = fs::read_dir(dir)
-        .with_context(|| format!("无法读取目录: {}", dir.display()))?
+        .with_context(|| format!("Failed to read directory: {}", dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
@@ -796,8 +854,8 @@ fn capture_tree(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     collect_files_recursive(dir, &mut files)?;
     let mut captured = BTreeMap::new();
     for path in files {
-        let bytes =
-            fs::read(&path).with_context(|| format!("无法读取导入前文件: {}", path.display()))?;
+        let bytes = fs::read(&path)
+            .with_context(|| format!("Failed to read pre-import file: {}", path.display()))?;
         captured.insert(path, bytes);
     }
     Ok(captured)
@@ -812,7 +870,10 @@ fn restore_tree(dir: &Path, saved: &BTreeMap<PathBuf, Vec<u8>>, label: &str) -> 
                     let entry = match entry {
                         Ok(value) => value,
                         Err(error) => {
-                            errors.push(format!("读取待回滚{}目录失败: {}", label, error));
+                            errors.push(format!(
+                                "Failed to read {} directory to roll back: {}",
+                                label, error
+                            ));
                             continue;
                         }
                     };
@@ -824,7 +885,7 @@ fn restore_tree(dir: &Path, saved: &BTreeMap<PathBuf, Vec<u8>>, label: &str) -> 
                     {
                         if let Err(error) = fs::remove_file(entry.path()) {
                             errors.push(format!(
-                                "移除本次新增{}失败（{}）: {}",
+                                "Failed to remove newly added {} ({}): {}",
                                 label,
                                 entry.path().display(),
                                 error
@@ -833,13 +894,16 @@ fn restore_tree(dir: &Path, saved: &BTreeMap<PathBuf, Vec<u8>>, label: &str) -> 
                     }
                 }
             }
-            Err(error) => errors.push(format!("读取待回滚{}目录失败: {}", label, error)),
+            Err(error) => errors.push(format!(
+                "Failed to read {} directory to roll back: {}",
+                label, error
+            )),
         }
     }
     for (path, bytes) in saved {
         if let Err(error) = atomic_write(path, bytes) {
             errors.push(format!(
-                "恢复{}失败（{}）: {}",
+                "Failed to restore {} ({}): {}",
                 label,
                 path.display(),
                 error
@@ -853,7 +917,10 @@ impl AgentRollback {
     fn capture(store: &Store) -> Result<Self> {
         let registry = if store.registry_path().exists() {
             Some(fs::read(store.registry_path()).with_context(|| {
-                format!("无法读取导入前注册表: {}", store.registry_path().display())
+                format!(
+                    "Failed to read pre-import registry: {}",
+                    store.registry_path().display()
+                )
             })?)
         } else {
             None
@@ -879,23 +946,23 @@ impl AgentRollback {
             None => Ok(()),
         };
         if let Err(error) = registry_result {
-            errors.push(format!("恢复注册表失败: {}", error));
+            errors.push(format!("Failed to restore registry: {}", error));
         }
 
         errors.extend(restore_tree(
             &self.store.accounts_dir(),
             &self.accounts,
-            "快照",
+            "snapshot",
         ));
         errors.extend(restore_tree(
             &self.store.backups_dir(),
             &self.backups,
-            "备份",
+            "backup",
         ));
         if errors.is_empty() {
             Ok(())
         } else {
-            bail!(errors.join("；"))
+            bail!(errors.join("; "))
         }
     }
 }
@@ -925,12 +992,17 @@ fn unique_backup_dir(agent_dir: &Path, prefix: &str) -> PathBuf {
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
-    ensure_private_dir(path).with_context(|| format!("无法创建私有备份目录: {}", path.display()))
+    ensure_private_dir(path).with_context(|| {
+        format!(
+            "Failed to create private backup directory: {}",
+            path.display()
+        )
+    })
 }
 
 fn ensure_import_target_usable(crypto: &dyn CryptoProvider) -> Result<()> {
     probe_provider_write(crypto, b"agent-switch import probe")
-        .context("无法使用当前目标存储引擎写入凭据：请检查系统凭据库、AGS_KEY 或 plain 配置")
+        .context("Cannot write credentials with the current target storage engine: check system credential store, AGS_KEY, or plain configuration")
 }
 
 fn build_raw_recovery_bundle(agent_dir: &Path, agent: &str) -> Result<RecoveryBundle> {
@@ -938,7 +1010,10 @@ fn build_raw_recovery_bundle(agent_dir: &Path, agent: &str) -> Result<RecoveryBu
     let mut bundle = RecoveryBundle::new(agent);
     if store.registry_path().exists() {
         let bytes = fs::read(store.registry_path()).with_context(|| {
-            format!("无法读取待恢复注册表: {}", store.registry_path().display())
+            format!(
+                "Failed to read registry to restore: {}",
+                store.registry_path().display()
+            )
         })?;
         bundle.insert_file("registry.json", &bytes);
     }
@@ -957,8 +1032,12 @@ fn build_raw_recovery_bundle(agent_dir: &Path, agent: &str) -> Result<RecoveryBu
                     path.file_name().unwrap_or_default().to_string_lossy()
                 )
             });
-        let bytes = fs::read(&path)
-            .with_context(|| format!("无法读取待恢复凭据文件: {}", path.display()))?;
+        let bytes = fs::read(&path).with_context(|| {
+            format!(
+                "Failed to read credential file to restore: {}",
+                path.display()
+            )
+        })?;
         bundle.insert_file(relative, &bytes);
     }
     Ok(bundle)
@@ -977,7 +1056,7 @@ fn build_portable_backup(
             .read_account(&account.key, local_crypto)
             .with_context(|| {
                 format!(
-                    "无法解密导入前本地账号 '{}'，拒绝创建不完整恢复包",
+                    "Failed to decrypt local account '{}' before import; refusing to create an incomplete recovery bundle",
                     account.key
                 )
             })?;
@@ -990,19 +1069,23 @@ fn build_portable_backup(
 fn remove_agent_state(store: &Store, keep_backup_dir: Option<&Path>) -> Result<()> {
     let registry_path = store.registry_path();
     if registry_path.exists() {
-        fs::remove_file(&registry_path)
-            .with_context(|| format!("无法清理不兼容注册表: {}", registry_path.display()))?;
+        fs::remove_file(&registry_path).with_context(|| {
+            format!(
+                "Failed to clean up incompatible registry: {}",
+                registry_path.display()
+            )
+        })?;
     }
 
     for (dir, label) in [
-        (store.accounts_dir(), "不兼容凭据"),
-        (store.backups_dir(), "旧备份"),
+        (store.accounts_dir(), "incompatible credentials"),
+        (store.backups_dir(), "legacy backups"),
     ] {
         if !dir.exists() {
             continue;
         }
         for entry in fs::read_dir(&dir)
-            .with_context(|| format!("无法读取{}目录: {}", label, dir.display()))?
+            .with_context(|| format!("Failed to read {} directory: {}", label, dir.display()))?
         {
             let entry = entry?;
             let path = entry.path();
@@ -1012,10 +1095,10 @@ fn remove_agent_state(store: &Store, keep_backup_dir: Option<&Path>) -> Result<(
             if entry.file_type()?.is_dir() {
                 // 保持保留目录链不变，其余备份子目录一并清理。
                 fs::remove_dir_all(&path)
-                    .with_context(|| format!("无法清理{}: {}", label, path.display()))?;
+                    .with_context(|| format!("Failed to clean up {}: {}", label, path.display()))?;
             } else {
                 fs::remove_file(&path)
-                    .with_context(|| format!("无法清理{}: {}", label, path.display()))?;
+                    .with_context(|| format!("Failed to clean up {}: {}", label, path.display()))?;
             }
         }
     }
@@ -1035,7 +1118,7 @@ fn prepare_agent_import(
         CompatibilityStatus::Incompatible(reason) => {
             if !opts.clean_incompatible {
                 bail!(
-                    "检测到应用 [{}] 本地数据不兼容 (原因: {})。请确认是否清理重置后再导入（或使用 --clean 参数）",
+                    "Incompatible local data detected for app [{}] (reason: {}). Confirm cleaning and resetting before import (or use --clean)",
                     agent,
                     reason
                 );
@@ -1050,7 +1133,7 @@ fn prepare_agent_import(
     } else {
         store
             .load_registry()
-            .with_context(|| format!("无法读取应用 [{}] 的本地注册表", agent))?
+            .with_context(|| format!("Failed to read local registry for app [{}]", agent))?
     };
 
     let mut decoded = Vec::with_capacity(app_data.registry.accounts.len());
@@ -1058,12 +1141,12 @@ fn prepare_agent_import(
         let raw = match app_data.get_credential(&account.key) {
             Some(result) => result.with_context(|| {
                 format!(
-                    "归档中账号 '{}' 的凭据编码无效 (agent: '{}')",
+                    "Invalid credential encoding for account '{}' in archive (agent: '{}')",
                     account.key, agent
                 )
             })?,
             None => bail!(
-                "归档中账号 '{}' 缺少凭据数据 (agent: '{}')",
+                "Account '{}' in archive is missing credential data (agent: '{}')",
                 account.key,
                 agent
             ),
@@ -1142,16 +1225,28 @@ fn prepare_agent_import(
 }
 
 fn verify_backup_file(backup: &PreparedBackup, password: &str) -> Result<()> {
-    let written = fs::read(&backup.file)
-        .with_context(|| format!("无法重新读取恢复包: {}", backup.file.display()))?;
+    let written = fs::read(&backup.file).with_context(|| {
+        format!(
+            "Failed to re-read recovery bundle: {}",
+            backup.file.display()
+        )
+    })?;
     match backup.kind {
         BackupKind::PortableArchive => {
-            decrypt_archive(&written, password)
-                .with_context(|| format!("无法校验预导入恢复包: {}", backup.file.display()))?;
+            decrypt_archive(&written, password).with_context(|| {
+                format!(
+                    "Failed to verify pre-import recovery bundle: {}",
+                    backup.file.display()
+                )
+            })?;
         }
         BackupKind::RawRecovery => {
-            decrypt_recovery_bundle(&written, password)
-                .with_context(|| format!("无法校验不兼容数据恢复包: {}", backup.file.display()))?;
+            decrypt_recovery_bundle(&written, password).with_context(|| {
+                format!(
+                    "Failed to verify incompatible-data recovery bundle: {}",
+                    backup.file.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -1166,7 +1261,7 @@ fn rollback_import(
     for rollback in rollbacks.iter().rev() {
         if let Err(restore_error) = rollback.restore() {
             rollback_errors.push(format!(
-                "恢复 {} 失败: {}",
+                "Failed to restore {}: {}",
                 rollback.store.dir().display(),
                 restore_error
             ));
@@ -1180,12 +1275,12 @@ fn rollback_import(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
         let retained_note = if retained.is_empty() {
-            "未能找到本次生成的恢复包，请检查 backups/ 目录".to_string()
+            "Could not find the recovery bundle generated by this run; inspect the backups/ directory".to_string()
         } else {
-            format!("本次恢复包已保留：{}", retained.join("、"))
+            format!("Recovery bundles retained: {}", retained.join(", "))
         };
         return Err(error.context(format!(
-            "导入失败，且回滚未完全成功：{}；{}",
+            "Import failed and rollback was incomplete: {}; {}",
             rollback_errors.join("；"),
             retained_note
         )));
@@ -1196,7 +1291,7 @@ fn rollback_import(
         if backup_dir.exists() {
             if let Err(cleanup_error) = fs::remove_dir_all(backup_dir) {
                 cleanup_errors.push(format!(
-                    "清理本次备份 {} 失败: {}",
+                    "Failed to clean up backup {}: {}",
                     backup_dir.display(),
                     cleanup_error
                 ));
@@ -1205,10 +1300,10 @@ fn rollback_import(
     }
 
     if cleanup_errors.is_empty() {
-        Err(error.context("导入失败，已回滚本次导入产生的本地变更"))
+        Err(error.context("Import failed; local changes from this import were rolled back"))
     } else {
         Err(error.context(format!(
-            "导入失败，本地变更已回滚，但清理本次备份未完全成功：{}",
+            "Import failed; local changes were rolled back, but cleaning up backups was incomplete: {}",
             cleanup_errors.join("；")
         )))
     }
@@ -1224,15 +1319,17 @@ fn rollback_recovery_import(
             if let Some(dir) = backup_dir {
                 let _ = fs::remove_dir_all(dir);
             }
-            Err(error.context("恢复失败，已回滚本次本地变更"))
+            Err(error.context("Recovery failed; local changes from this run were rolled back"))
         }
         Err(restore_error) => {
             let retained = backup_dir
                 .filter(|path| path.exists())
-                .map(|path| format!("；本次备份已保留：{}", path.display()))
-                .unwrap_or_else(|| "；未能找到本次生成的恢复备份".to_string());
+                .map(|path| format!("; backup retained: {}", path.display()))
+                .unwrap_or_else(|| {
+                    "; could not find the recovery backup generated by this run".to_string()
+                });
             Err(error.context(format!(
-                "恢复失败且自动回滚未完全成功：{}{}",
+                "Recovery failed and automatic rollback was incomplete: {}{}",
                 restore_error, retained
             )))
         }
@@ -1246,13 +1343,13 @@ fn restore_recovery_bundle_with_crypto(
     local_crypto: &dyn CryptoProvider,
 ) -> Result<RecoveryImportReport> {
     if password.trim().is_empty() {
-        bail!("恢复必须提供独立的解密口令，且不能为空");
+        bail!("Recovery requires a separate decryption passphrase that cannot be empty");
     }
     if !input_path.exists() {
-        bail!("恢复包不存在: {}", input_path.display());
+        bail!("Recovery bundle does not exist: {}", input_path.display());
     }
     let encrypted = fs::read(input_path)
-        .with_context(|| format!("无法读取恢复包: {}", input_path.display()))?;
+        .with_context(|| format!("Failed to read recovery bundle: {}", input_path.display()))?;
     let bundle = decrypt_recovery_bundle(&encrypted, password)?;
     let validated = validate_recovery_bundle(&bundle, base_dir)?;
 
@@ -1267,25 +1364,36 @@ fn restore_recovery_bundle_with_crypto(
     let registry_bytes = bundle
         .get_file("registry.json")
         .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("恢复包缺少 registry.json"))?;
+        .ok_or_else(|| anyhow::anyhow!("Recovery bundle is missing registry.json"))?;
     let mut snapshot_files = Vec::new();
     for (file_id, bytes) in &validated.snapshots {
         let relative = format!("accounts/{}.json", file_id);
-        let plaintext = decode_recovery_snapshot(bytes, local_crypto)
-            .with_context(|| format!("无法解密恢复包中的快照（{}）", relative))?;
-        let encrypted = local_crypto
-            .encrypt(&plaintext)
-            .with_context(|| format!("无法使用当前目标引擎重新加密恢复快照（{}）", relative))?;
+        let plaintext = decode_recovery_snapshot(bytes, local_crypto).with_context(|| {
+            format!(
+                "Failed to decrypt snapshot in recovery bundle ({})",
+                relative
+            )
+        })?;
+        let encrypted = local_crypto.encrypt(&plaintext).with_context(|| {
+            format!(
+                "Failed to re-encrypt recovery snapshot with the current target engine ({})",
+                relative
+            )
+        })?;
         verify_provider_frame(&encrypted, local_crypto)?;
         if local_crypto.decrypt(&encrypted)? != plaintext {
-            bail!("恢复快照加密自检失败：解密结果不一致");
+            bail!("Recovery snapshot encryption self-check failed: decrypted data does not match");
         }
         let path = store.accounts_dir().join(format!("{}.json", file_id));
         snapshot_files.push((path, plaintext));
     }
     if !agent_dir.exists() {
-        fs::create_dir_all(&agent_dir)
-            .with_context(|| format!("无法创建恢复目标目录: {}", agent_dir.display()))?;
+        fs::create_dir_all(&agent_dir).with_context(|| {
+            format!(
+                "Failed to create recovery target directory: {}",
+                agent_dir.display()
+            )
+        })?;
     }
 
     let before = AgentRollback::capture(&store)?;
@@ -1373,14 +1481,18 @@ fn restore_recovery_bundle_with_crypto(
     // 重新从磁盘验证每份新写入快照均能被目标引擎解密且内容一致。
     let verify = (|| -> Result<()> {
         for (path, expected) in &snapshot_files {
-            let actual = fs::read(path)
-                .with_context(|| format!("无法重新读取恢复快照: {}", path.display()))?;
+            let actual = fs::read(path).with_context(|| {
+                format!("Failed to re-read recovery snapshot: {}", path.display())
+            })?;
             verify_provider_frame(&actual, local_crypto)?;
-            let plaintext = local_crypto
-                .decrypt(&actual)
-                .with_context(|| format!("恢复后无法解密快照: {}", path.display()))?;
+            let plaintext = local_crypto.decrypt(&actual).with_context(|| {
+                format!(
+                    "Failed to decrypt snapshot after recovery: {}",
+                    path.display()
+                )
+            })?;
             if plaintext != *expected {
-                bail!("恢复后校验失败：快照内容不一致");
+                bail!("Post-recovery verification failed: snapshot content does not match");
             }
         }
         Ok(())
@@ -1406,17 +1518,21 @@ pub fn inspect_import_input(input_path: &Path) -> Result<ImportInputKind> {
     use std::io::Read;
 
     let mut file = fs::File::open(input_path)
-        .with_context(|| format!("无法读取备份文件: {}", input_path.display()))?;
+        .with_context(|| format!("Failed to read backup file: {}", input_path.display()))?;
     let mut magic = [0u8; 7];
-    file.read_exact(&mut magic)
-        .with_context(|| format!("无法识别备份文件格式: {}", input_path.display()))?;
+    file.read_exact(&mut magic).with_context(|| {
+        format!(
+            "Failed to identify backup file format: {}",
+            input_path.display()
+        )
+    })?;
     if &magic == ARCHIVE_MAGIC {
         Ok(ImportInputKind::PortableArchive)
     } else if &magic == RECOVERY_MAGIC {
         Ok(ImportInputKind::RawRecovery)
     } else {
         bail!(
-            "无法识别备份文件格式（需要 AGSEXP1 或 AGSREC1 头）: {}",
+            "Unrecognized backup file format (expected AGSEXP1 or AGSREC1 header): {}",
             input_path.display()
         )
     }
@@ -1447,14 +1563,14 @@ fn decode_recovery_snapshot(raw: &[u8], local_crypto: &dyn CryptoProvider) -> Re
         SnapshotFrame::AesV1 => local_crypto
             .decrypt(raw)
             .with_context(|| {
-                "恢复包中的 AGSV1 快照无法使用当前密钥解密（需要原机器 AGS_KEY/系统凭据库，或先在原机器运行 `ags export`）"
+                "AGSV1 snapshot in recovery bundle cannot be decrypted with the current key (requires the original machine AGS_KEY/system credential store, or run `ags export` on the original machine first)"
             })?,
     };
     // 旧快照应始终是 JSON 对象；拒绝把任意二进制内容当凭据重新加密。
-    let value: serde_json::Value =
-        serde_json::from_slice(&plaintext).context("恢复包中的账号快照不是有效 JSON")?;
+    let value: serde_json::Value = serde_json::from_slice(&plaintext)
+        .context("Account snapshot in recovery bundle is not valid JSON")?;
     if !value.is_object() {
-        bail!("恢复包中的账号快照不是 JSON 对象");
+        bail!("Account snapshot in recovery bundle is not a JSON object");
     }
     Ok(plaintext)
 }
@@ -1471,7 +1587,7 @@ pub(crate) fn run_export_with_crypto(
     crypto: &dyn CryptoProvider,
 ) -> Result<ExportReport> {
     if opts.password.trim().is_empty() {
-        bail!("导出必须提供独立的加密口令，且不能为空");
+        bail!("Export requires a separate encryption passphrase that cannot be empty");
     }
 
     let mut archive = ExportArchive::new();
@@ -1487,7 +1603,7 @@ pub(crate) fn run_export_with_crypto(
         }
 
         let reg = store.load_registry().with_context(|| {
-            format!("无法读取应用 '{}' 的本地注册表，拒绝生成不完整导出", agent)
+            format!("Failed to read local registry for app '{}'; refusing to generate an incomplete export", agent)
         })?;
 
         if reg.accounts.is_empty() {
@@ -1498,7 +1614,10 @@ pub(crate) fn run_export_with_crypto(
         let mut count = 0;
         for acc in &reg.accounts {
             let raw_bytes = store.read_account(&acc.key, crypto).with_context(|| {
-                format!("无法读取并解密账号 '{}' (agent: '{}')", acc.key, agent)
+                format!(
+                    "Failed to read and decrypt account '{}' (agent: '{}')",
+                    acc.key, agent
+                )
             })?;
             app_data.insert_credential(&acc.key, &raw_bytes);
             count += 1;
@@ -1513,7 +1632,7 @@ pub(crate) fn run_export_with_crypto(
     }
 
     if total_accounts == 0 {
-        bail!("未找到任何受管账号可供导出");
+        bail!("No managed accounts found to export");
     }
 
     let encrypted_bytes = encrypt_archive(&archive, &opts.password)?;
@@ -1523,7 +1642,12 @@ pub(crate) fn run_export_with_crypto(
     atomic_write(&opts.output_path, &encrypted_bytes)?;
 
     let file_size = fs::metadata(&opts.output_path)
-        .with_context(|| format!("无法读取导出文件元数据: {}", opts.output_path.display()))?
+        .with_context(|| {
+            format!(
+                "Failed to read export file metadata: {}",
+                opts.output_path.display()
+            )
+        })?
         .len();
 
     Ok(ExportReport {
@@ -1562,10 +1686,10 @@ pub fn restore_recovery_bundle(opts: &ImportOptions) -> Result<RecoveryImportRep
 /// 仅解密恢复包并返回其中的 agent；用于 `--agent` 预检，不写任何目标文件。
 pub fn recovery_bundle_agent(input_path: &Path, password: &str) -> Result<String> {
     if password.trim().is_empty() {
-        bail!("恢复必须提供独立的解密口令，且不能为空");
+        bail!("Recovery requires a separate decryption passphrase that cannot be empty");
     }
     let encrypted = fs::read(input_path)
-        .with_context(|| format!("无法读取恢复包: {}", input_path.display()))?;
+        .with_context(|| format!("Failed to read recovery bundle: {}", input_path.display()))?;
     Ok(decrypt_recovery_bundle(&encrypted, password)?.agent)
 }
 
@@ -1574,15 +1698,15 @@ pub(crate) fn run_import_with_crypto(
     local_crypto: &dyn CryptoProvider,
 ) -> Result<ImportReport> {
     if opts.password.trim().is_empty() {
-        bail!("导入必须提供独立的解密口令，且不能为空");
+        bail!("Import requires a separate decryption passphrase that cannot be empty");
     }
 
     if !opts.input_path.exists() {
-        bail!("导入文件不存在: {}", opts.input_path.display());
+        bail!("Import file does not exist: {}", opts.input_path.display());
     }
 
     let encrypted_data = fs::read(&opts.input_path)
-        .with_context(|| format!("无法读取备份文件: {}", opts.input_path.display()))?;
+        .with_context(|| format!("Failed to read backup file: {}", opts.input_path.display()))?;
     let archive = decrypt_archive(&encrypted_data, &opts.password)?;
 
     // 在任何备份、清理或写入前确认目标引擎可写且帧格式正确。
@@ -1649,7 +1773,8 @@ pub(crate) fn run_import_with_crypto(
             return rollback_import(
                 &rollbacks,
                 &created_backups,
-                anyhow::Error::new(error).context(format!("无法创建应用目录: {}", item.agent)),
+                anyhow::Error::new(error)
+                    .context(format!("Failed to create app directory: {}", item.agent)),
             );
         }
 
@@ -1670,7 +1795,10 @@ pub(crate) fn run_import_with_crypto(
                     return rollback_import(
                         &rollbacks,
                         &created_backups,
-                        anyhow::anyhow!("导入后校验失败：账号 '{}' 内容不一致", key),
+                        anyhow::anyhow!(
+                            "Post-import verification failed: account '{}' content does not match",
+                            key
+                        ),
                     );
                 }
                 Err(error) => {
@@ -1768,8 +1896,8 @@ mod tests {
         assert!(recovery_file.exists());
         assert!(backup_dir.exists());
         let message = error.to_string();
-        assert!(message.contains("回滚未完全成功"));
-        assert!(message.contains("恢复包已保留"));
+        assert!(message.contains("rollback was incomplete"));
+        assert!(message.contains("Recovery bundles retained"));
         assert!(message.contains(&backup_dir.display().to_string()));
     }
 
@@ -1861,7 +1989,8 @@ mod tests {
 
         let err = decrypt_archive(&encrypted, "wrong-password").unwrap_err();
         assert!(
-            err.to_string().contains("密码错误或备份文件已损坏"),
+            err.to_string()
+                .contains("Incorrect password or backup file is corrupted"),
             "Error was: {}",
             err
         );
@@ -1879,7 +2008,8 @@ mod tests {
 
         let err = decrypt_archive(&encrypted, password).unwrap_err();
         assert!(
-            err.to_string().contains("密码错误或备份文件已损坏"),
+            err.to_string()
+                .contains("Incorrect password or backup file is corrupted"),
             "Error was: {}",
             err
         );
@@ -1895,7 +2025,7 @@ mod tests {
         encrypted[0] = b'X';
         let err = decrypt_archive(&encrypted, password).unwrap_err();
         assert!(
-            err.to_string().contains("文件头魔数不匹配"),
+            err.to_string().contains("header magic mismatch"),
             "Error was: {}",
             err
         );
@@ -1911,7 +2041,7 @@ mod tests {
         encrypted[7] = 0x99;
         let err = decrypt_archive(&encrypted, password).unwrap_err();
         assert!(
-            err.to_string().contains("不支持的备份版本"),
+            err.to_string().contains("Unsupported backup version"),
             "Error was: {}",
             err
         );
@@ -1922,7 +2052,7 @@ mod tests {
         let short_data = b"AGSEXP1";
         let err = decrypt_archive(short_data, "pass").unwrap_err();
         assert!(
-            err.to_string().contains("数据长度过短"),
+            err.to_string().contains("data too short"),
             "Error was: {}",
             err
         );
@@ -1938,7 +2068,7 @@ mod tests {
             for secret in secrets {
                 assert!(
                     !bytes.windows(secret.len()).any(|window| window == *secret),
-                    "合成明文测试凭据不应写入文件: {}",
+                    "Synthetic plaintext test credential must not be written to disk: {}",
                     path.display()
                 );
             }
@@ -1979,11 +2109,11 @@ mod tests {
         }
 
         fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
-            bail!("synthetic OS 凭据库不可用")
+            bail!("synthetic OS credential store unavailable")
         }
 
         fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>> {
-            bail!("synthetic OS 凭据库不可用")
+            bail!("synthetic OS credential store unavailable")
         }
     }
 
@@ -2389,7 +2519,7 @@ mod tests {
         match compat {
             CompatibilityStatus::Incompatible(reason) => {
                 assert!(
-                    reason.contains("无法使用当前本地密钥或引擎解密"),
+                    reason.contains("cannot be decrypted with the current local key or engine"),
                     "Reason was: {}",
                     reason
                 );
@@ -2560,7 +2690,7 @@ mod tests {
 
         let err = run_import_with_crypto(&opts, &FailingProvider).unwrap_err();
         assert!(
-            err.to_string().contains("凭据库") || err.to_string().contains("写入"),
+            err.to_string().contains("credential store") || err.to_string().contains("write"),
             "unexpected error: {err:#}"
         );
         assert!(!err.to_string().contains("synthetic"));
@@ -2721,8 +2851,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            format!("{error:#}").contains("无法使用当前密钥解密")
-                || format!("{error:#}").contains("无法解密恢复包中的快照")
+            format!("{error:#}").contains("cannot be decrypted with the current key")
+                || format!("{error:#}").contains("Failed to decrypt snapshot in recovery bundle")
         );
         assert_eq!(
             fs::read(target_store.accounts_dir().join(format!(

@@ -88,7 +88,7 @@ pub async fn login_codex_account_with_options(
         return match cleanup {
             Ok(()) => Err(error),
             Err(cleanup_error) => Err(error.context(format!(
-                "官方 Codex 登录失败后清理临时认证环境也失败: {cleanup_error}"
+                "Official Codex login failed and cleaning up the temporary auth environment also failed: {cleanup_error}"
             ))),
         };
     }
@@ -98,11 +98,15 @@ pub async fn login_codex_account_with_options(
     let raw = match (auth_result, cleanup_result) {
         (Ok(raw), Ok(())) => raw,
         (Ok(_), Err(cleanup_error)) => {
-            return Err(cleanup_error.context("清理临时 Codex 认证环境失败"));
+            return Err(
+                cleanup_error.context("Failed to clean up temporary Codex auth environment")
+            );
         }
         (Err(error), Ok(())) => return Err(error),
         (Err(error), Err(cleanup_error)) => {
-            return Err(error.context(format!("清理临时 Codex 认证环境也失败: {cleanup_error}")));
+            return Err(error.context(format!(
+                "Cleaning up temporary Codex auth environment also failed: {cleanup_error}"
+            )));
         }
     };
 
@@ -116,17 +120,26 @@ struct LoginHome {
 
 fn create_login_home(parent: Option<&Path>) -> Result<LoginHome> {
     let parent = parent.map(Path::to_path_buf).unwrap_or_else(env::temp_dir);
-    fs::create_dir_all(&parent)
-        .with_context(|| format!("无法准备临时认证环境父目录: {}", parent.display()))?;
+    fs::create_dir_all(&parent).with_context(|| {
+        format!(
+            "Failed to prepare temporary auth environment parent directory: {}",
+            parent.display()
+        )
+    })?;
     let temp = tempfile::Builder::new()
         .prefix(LOGIN_HOME_PREFIX)
         .tempdir_in(&parent)
-        .with_context(|| format!("无法创建隔离 Codex 登录目录: {}", parent.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to create isolated Codex login directory: {}",
+                parent.display()
+            )
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
-            .context("无法设置隔离 Codex 登录目录权限")?;
+            .context("Failed to set isolated Codex login directory permissions")?;
     }
     let path = temp.path().to_path_buf();
     Ok(LoginHome { temp, path })
@@ -143,10 +156,10 @@ fn close_login_home(temp: tempfile::TempDir, auth_path: &Path) -> Result<()> {
     let close_result = temp.close();
     match (remove_result, close_result) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error).context("无法删除临时 Codex auth.json"),
-        (Ok(()), Err(error)) => Err(error).context("无法删除临时 Codex 登录目录"),
+        (Err(error), Ok(())) => Err(error).context("Failed to remove temporary Codex auth.json"),
+        (Ok(()), Err(error)) => Err(error).context("Failed to remove temporary Codex login directory"),
         (Err(remove_error), Err(close_error)) => bail!(
-            "无法删除临时 Codex auth.json ({remove_error})，且无法删除临时登录目录 ({close_error})"
+            "Failed to remove temporary Codex auth.json ({remove_error}) and failed to remove temporary login directory ({close_error})"
         ),
     }
 }
@@ -192,19 +205,19 @@ async fn run_official_login(
 
     let mut child = command
         .spawn()
-        .context("无法启动官方 Codex 登录流程；请确认 codex 在 PATH 中")?;
+        .context("Failed to start official Codex login; make sure codex is on PATH")?;
     let child_pid = child.id();
     let status = tokio::select! {
-        result = child.wait() => result.context("等待官方 Codex 登录进程失败")?,
+        result = child.wait() => result.context("Failed to wait for official Codex login process")?,
         signal = tokio::signal::ctrl_c() => {
-            signal.context("无法监听取消信号")?;
+            signal.context("Failed to listen for cancellation signal")?;
             let _ = child.kill().await;
             let _ = child.wait().await;
             #[cfg(unix)]
             if let Some(pid) = child_pid {
                 let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
             }
-            bail!("官方 Codex 登录已取消；未修改本地账号");
+            bail!("Official Codex login was cancelled; local accounts were not modified");
         }
     };
     if !status.success() {
@@ -212,43 +225,43 @@ async fn run_official_login(
             .code()
             .map(|value| value.to_string())
             .unwrap_or_else(|| "signal".to_string());
-        bail!("官方 Codex 登录未完成（退出状态: {code}）；未修改本地账号");
+        bail!("Official Codex login did not complete (exit status: {code}); local accounts were not modified");
     }
     Ok(())
 }
 
 fn read_and_validate_login_auth(path: &Path) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)
-        .with_context(|| "官方 Codex 登录完成后未找到隔离的 auth.json")?;
+        .with_context(|| "Isolated auth.json not found after official Codex login completed")?;
     if !metadata.file_type().is_file() {
-        bail!("官方 Codex 登录结果不是普通文件，已拒绝导入");
+        bail!("Official Codex login result is not a regular file; import refused");
     }
     if metadata.len() > MAX_AUTH_FILE_BYTES {
-        bail!("官方 Codex 登录结果超过大小限制，已拒绝导入");
+        bail!("Official Codex login result exceeds size limit; import refused");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .context("无法限制临时 Codex auth.json 权限")?;
+            .context("Failed to restrict temporary Codex auth.json permissions")?;
     }
-    let raw = fs::read(path).context("无法读取隔离的 Codex 登录结果")?;
+    let raw = fs::read(path).context("Failed to read isolated Codex login result")?;
     validate_login_auth(&raw)?;
     Ok(raw)
 }
 
 fn validate_login_auth(raw: &[u8]) -> Result<()> {
-    let value: Value =
-        serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("Codex 登录结果不是有效 JSON"))?;
+    let value: Value = serde_json::from_slice(raw)
+        .map_err(|_| anyhow::anyhow!("Codex login result is not valid JSON"))?;
     let object = value
         .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Codex 登录结果必须是 JSON 对象"))?;
+        .ok_or_else(|| anyhow::anyhow!("Codex login result must be a JSON object"))?;
     if let Some(mode) = object.get("auth_mode").filter(|value| !value.is_null()) {
         let mode = mode
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Codex 登录结果 auth_mode 格式无效"))?;
+            .ok_or_else(|| anyhow::anyhow!("Codex login result has invalid auth_mode format"))?;
         if !mode.eq_ignore_ascii_case("chatgpt") {
-            bail!("只支持官方 ChatGPT OAuth 登录，拒绝导入 auth_mode='{mode}' 的凭据");
+            bail!("Only official ChatGPT OAuth login is supported; refused to import credentials with auth_mode='{mode}'");
         }
     }
     if object
@@ -256,21 +269,23 @@ fn validate_login_auth(raw: &[u8]) -> Result<()> {
         .and_then(Value::as_str)
         .is_some_and(|value| !value.trim().is_empty())
     {
-        bail!("只支持官方 ChatGPT OAuth 登录，拒绝导入 API Key 凭据");
+        bail!(
+            "Only official ChatGPT OAuth login is supported; refused to import API Key credentials"
+        );
     }
     let tokens = object
         .get("tokens")
         .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("Codex 登录结果缺少 ChatGPT tokens"))?;
+        .ok_or_else(|| anyhow::anyhow!("Codex login result is missing ChatGPT tokens"))?;
     for field in ["access_token", "refresh_token"] {
         let value = tokens
             .get(field)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Codex 登录结果缺少 {field}"))?;
+            .ok_or_else(|| anyhow::anyhow!("Codex login result is missing {field}"))?;
         if value.len() > 128 * 1024 || value.contains(['\r', '\n', '\0']) {
-            bail!("Codex 登录结果中的 {field} 格式无效");
+            bail!("Codex login result has invalid {field} format");
         }
     }
     if let Some(id_token) = tokens.get("id_token").filter(|value| !value.is_null()) {
@@ -278,23 +293,23 @@ fn validate_login_auth(raw: &[u8]) -> Result<()> {
             .as_str()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Codex 登录结果中的 id_token 格式无效"))?;
+            .ok_or_else(|| anyhow::anyhow!("Codex login result has invalid id_token format"))?;
         if id_token.len() > 128 * 1024 || id_token.contains(['\r', '\n', '\0']) {
-            bail!("Codex 登录结果中的 id_token 格式无效");
+            bail!("Codex login result has invalid id_token format");
         }
     }
 
     let (key, email, _, mode) = CodexAgent::parse_identity(raw)
-        .map_err(|_| anyhow::anyhow!("无法识别官方 Codex 登录账号"))?;
+        .map_err(|_| anyhow::anyhow!("Could not identify official Codex login account"))?;
     if mode.as_deref() != Some("oauth") {
-        bail!("官方 Codex 登录结果不是 ChatGPT OAuth 凭据");
+        bail!("Official Codex login result is not ChatGPT OAuth credentials");
     }
     if key == "codex:api_key_user"
         || key == "codex:unknown_codex_user"
         || email == "api_key_user"
         || email == "unknown_codex_user"
     {
-        bail!("无法从官方 Codex 登录结果识别 ChatGPT 账号身份");
+        bail!("Could not identify ChatGPT account identity from official Codex login result");
     }
     Ok(())
 }
@@ -302,7 +317,7 @@ fn validate_login_auth(raw: &[u8]) -> Result<()> {
 fn validate_alias(alias: Option<&str>) -> Result<()> {
     if let Some(alias) = alias {
         if alias.trim().is_empty() || alias.contains(['\r', '\n', '\0']) {
-            bail!("账号别名不能为空或包含控制字符");
+            bail!("Account alias cannot be empty or contain control characters");
         }
     }
     Ok(())
@@ -310,7 +325,7 @@ fn validate_alias(alias: Option<&str>) -> Result<()> {
 
 fn ensure_storage_usable(crypto: &dyn CryptoProvider) -> Result<()> {
     probe_provider_write(crypto, LOGIN_STORAGE_PROBE)
-        .context("无法使用当前凭据存储写入；登录前请检查系统凭据库、AGS_KEY 或 plain 配置")
+        .context("Cannot write with the current credential store; before logging in check the system credential store, AGS_KEY, or plain configuration")
 }
 
 fn save_login_auth(
@@ -320,8 +335,10 @@ fn save_login_auth(
     raw: &[u8],
 ) -> Result<CodexLoginReport> {
     let (key, email, plan, mode) = CodexAgent::parse_identity(raw)
-        .map_err(|_| anyhow::anyhow!("无法识别官方 Codex 登录账号"))?;
-    let mut registry = store.load_registry().context("无法读取 Codex 账号注册表")?;
+        .map_err(|_| anyhow::anyhow!("Could not identify official Codex login account"))?;
+    let mut registry = store
+        .load_registry()
+        .context("Failed to read Codex account registry")?;
 
     let account = Account {
         key: key.clone(),
@@ -345,32 +362,33 @@ fn save_login_auth(
     let write_result = (|| -> Result<CodexLoginReport> {
         store
             .write_account(&key, raw, crypto)
-            .context("无法保存 Codex 登录凭据")?;
+            .context("Failed to save Codex login credentials")?;
         let stored = store
             .read_account_ciphertext(&key)
-            .context("无法验证 Codex 登录凭据帧")?;
-        verify_provider_frame(&stored, crypto)
-            .context("保存的 Codex 登录凭据帧与当前存储引擎不匹配")?;
+            .context("Failed to verify Codex login credential frame")?;
+        verify_provider_frame(&stored, crypto).context(
+            "Saved Codex login credential frame does not match the current storage engine",
+        )?;
         let roundtrip = store
             .read_account(&key, crypto)
-            .context("无法验证 Codex 登录凭据读取结果")?;
+            .context("Failed to verify Codex login credential read")?;
         if roundtrip != raw {
-            bail!("Codex 登录凭据写入后校验不一致");
+            bail!("Codex login credential verification after write did not match");
         }
         store
             .save_registry(&registry)
-            .context("无法保存 Codex 账号注册表")?;
+            .context("Failed to save Codex account registry")?;
         if let Some(old_key) = old_key.as_deref() {
             store
                 .delete_account(old_key)
-                .context("无法清理被替换的旧账号快照")?;
+                .context("Failed to clean up replaced old account snapshot")?;
         }
         let persisted = store
             .load_registry()
-            .context("无法验证已保存的 Codex 账号注册表")?;
+            .context("Failed to verify saved Codex account registry")?;
         let saved_index = persisted
             .find_by_key_or_email(&key, &email)
-            .context("注册表中找不到刚保存的 Codex 账号")?;
+            .context("Newly saved Codex account not found in registry")?;
         Ok(CodexLoginReport {
             account: persisted.accounts[saved_index].clone(),
             updated: updated_flag,
@@ -397,9 +415,12 @@ fn capture_registry(store: &Store) -> Result<Option<Vec<u8>>> {
     if !path.exists() {
         return Ok(None);
     }
-    fs::read(&path)
-        .map(Some)
-        .with_context(|| format!("无法读取待回滚的 Codex 注册表: {}", path.display()))
+    fs::read(&path).map(Some).with_context(|| {
+        format!(
+            "Failed to read Codex registry to roll back: {}",
+            path.display()
+        )
+    })
 }
 
 fn capture_snapshot(store: &Store, key: &str) -> Result<Option<Vec<u8>>> {
@@ -409,7 +430,7 @@ fn capture_snapshot(store: &Store, key: &str) -> Result<Option<Vec<u8>>> {
     store
         .read_account_ciphertext(key)
         .map(Some)
-        .with_context(|| format!("无法读取待回滚的 Codex 账号快照: {key}"))
+        .with_context(|| format!("Failed to read Codex account snapshot to roll back: {key}"))
 }
 
 fn rollback_login_save(
@@ -422,11 +443,11 @@ fn rollback_login_save(
 ) -> Result<()> {
     let mut errors = Vec::new();
     if let Err(error) = restore_snapshot(store, key, previous_target) {
-        errors.push(format!("恢复新账号快照失败: {error}"));
+        errors.push(format!("Failed to restore new account snapshot: {error}"));
     }
     if let Some(old_key) = old_key {
         if let Err(error) = restore_snapshot(store, old_key, previous_old) {
-            errors.push(format!("恢复旧账号快照失败: {error}"));
+            errors.push(format!("Failed to restore old account snapshot: {error}"));
         }
     }
     let registry_path = store.registry_path();
@@ -435,12 +456,12 @@ fn rollback_login_save(
         None if registry_path.exists() => fs::remove_file(&registry_path).map_err(Into::into),
         None => Ok(()),
     } {
-        errors.push(format!("恢复账号注册表失败: {error}"));
+        errors.push(format!("Failed to restore account registry: {error}"));
     }
     if errors.is_empty() {
         Ok(())
     } else {
-        bail!(errors.join("；"))
+        bail!(errors.join("; "))
     }
 }
 
@@ -448,7 +469,7 @@ fn finish_login_failure(error: anyhow::Error, rollback: Result<()>) -> anyhow::E
     match rollback {
         Ok(()) => error,
         Err(rollback_error) => error.context(format!(
-            "Codex 登录结果回滚失败，需要人工检查凭据存储: {rollback_error}"
+            "Codex login rollback failed; manual inspection of credential storage is required: {rollback_error}"
         )),
     }
 }

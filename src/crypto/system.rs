@@ -74,17 +74,17 @@ impl std::fmt::Display for SystemStoreError {
         match self.kind {
             SystemStoreErrorKind::Unavailable => write!(
                 f,
-                "OS 凭据库不可用（{}）。请解锁/启动系统凭据库，或显式设置 AGS_CRYPTO_PROVIDER=env 并提供 AGS_KEY。",
+                "OS credential store unavailable ({}). Unlock/start the system credential store, or explicitly set AGS_CRYPTO_PROVIDER=env and provide AGS_KEY.",
                 self.message
             ),
             SystemStoreErrorKind::Denied => write!(
                 f,
-                "无法访问 OS 凭据库（权限被拒绝：{}）。请授予权限，或显式设置 AGS_CRYPTO_PROVIDER=env 并提供 AGS_KEY。",
+                "Cannot access OS credential store (permission denied: {}). Grant access, or explicitly set AGS_CRYPTO_PROVIDER=env and provide AGS_KEY.",
                 self.message
             ),
             SystemStoreErrorKind::Corrupt => write!(
                 f,
-                "OS 凭据库中的 agent-switch 主密钥无效（{}）。请恢复系统凭据库或重新初始化凭据存储。",
+                "Invalid agent-switch master key in OS credential store ({}). Restore the system credential store or reinitialize credential storage.",
                 self.message
             ),
         }
@@ -187,7 +187,7 @@ impl SystemCryptoProvider {
         let key = self
             .store
             .load_or_create_key()
-            .map_err(|e| anyhow!("加载系统主密钥失败: {e}"))?;
+            .map_err(|e| anyhow!("Failed to load system master key: {e}"))?;
         let _ = self.cached_key.set(key);
         Ok(key)
     }
@@ -205,7 +205,7 @@ impl CryptoProvider for SystemCryptoProvider {
     }
 
     fn description(&self) -> String {
-        "system [AES-256-GCM: OS 凭据库主密钥]".to_string()
+        "system [AES-256-GCM: OS credential store master key]".to_string()
     }
 
     fn is_encrypted_configured(&self) -> bool {
@@ -240,19 +240,19 @@ impl CryptoProvider for SystemCryptoProvider {
 
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
         if ciphertext.starts_with(MAGIC_PLAIN) {
-            bail!("系统存储引擎不会解密旧明文快照；请先运行凭据迁移");
+            bail!("system storage engine does not decrypt legacy plaintext snapshots; run credential migration first");
         }
         if !ciphertext.starts_with(MAGIC_V1) {
             // Unframed legacy bytes are not silently interpreted as plaintext by a
             // secure provider; migration is required before using system storage.
-            bail!("无法识别的凭据帧；请运行凭据迁移以将旧格式转换为当前引擎");
+            bail!("Unrecognized credential frame; run credential migration to convert legacy formats to the current engine");
         }
         if ciphertext.len() < FRAME_PREFIX_LEN + TAG_LEN {
             bail!("Ciphertext too short (corrupted or truncated)");
         }
         let scheme = ciphertext[5];
         if scheme != SYSTEM_SCHEME {
-            bail!("不支持的 AGSV1 系统凭据帧方案: {scheme}");
+            bail!("Unsupported AGSV1 system credential frame scheme: {scheme}");
         }
         let key = self.key()?;
         let nonce = &ciphertext[6..18];
@@ -267,7 +267,9 @@ impl CryptoProvider for SystemCryptoProvider {
                     aad: MAGIC_V1,
                 },
             )
-            .map_err(|e| anyhow!("系统凭据解密失败（密钥不匹配或数据损坏）: {e}"))?;
+            .map_err(|e| {
+                anyhow!("System credential decryption failed (key mismatch or corrupted data): {e}")
+            })?;
         Ok(decrypted)
     }
 }
@@ -329,14 +331,17 @@ mod platform {
             .ok_or_else(|| {
                 store_error(
                     SystemStoreErrorKind::Unavailable,
-                    "无法确定用户缓存目录以串行化主密钥创建",
+                    "Cannot determine user cache directory to serialize master key creation",
                 )
             })?;
         let dir = base.join("agent-switch");
         std::fs::create_dir_all(&dir).map_err(|error| {
             store_error(
                 SystemStoreErrorKind::Unavailable,
-                format!("无法创建主密钥锁目录 {}: {error}", dir.display()),
+                format!(
+                    "Failed to create master key lock directory {}: {error}",
+                    dir.display()
+                ),
             )
         })?;
         #[cfg(unix)]
@@ -346,7 +351,7 @@ mod platform {
                 |error| {
                     store_error(
                         SystemStoreErrorKind::Unavailable,
-                        format!("无法设置主密钥锁目录权限: {error}"),
+                        format!("Failed to set master key lock directory permissions: {error}"),
                     )
                 },
             )?;
@@ -363,7 +368,7 @@ mod platform {
         let file = options.open(&path).map_err(|error| {
             store_error(
                 SystemStoreErrorKind::Unavailable,
-                format!("无法打开主密钥锁 {}: {error}", path.display()),
+                format!("Failed to open master key lock {}: {error}", path.display()),
             )
         })?;
         #[cfg(unix)]
@@ -373,7 +378,7 @@ mod platform {
                 |error| {
                     store_error(
                         SystemStoreErrorKind::Unavailable,
-                        format!("无法设置主密钥锁权限: {error}"),
+                        format!("Failed to set master key lock permissions: {error}"),
                     )
                 },
             )?;
@@ -381,7 +386,7 @@ mod platform {
         file.lock().map_err(|error| {
             store_error(
                 SystemStoreErrorKind::Unavailable,
-                format!("无法获取主密钥锁: {error}"),
+                format!("Failed to acquire master key lock: {error}"),
             )
         })?;
         Ok(KeyCreationLock { file })
@@ -474,7 +479,7 @@ mod platform {
                 .map_err(|e| {
                     store_error(
                         SystemStoreErrorKind::Unavailable,
-                        format!("secret-tool 不可用: {e}"),
+                        format!("secret-tool unavailable: {e}"),
                     )
                 })?;
             if output.status.success() {
@@ -505,7 +510,7 @@ mod platform {
             };
             Err(store_error(
                 kind,
-                format!("secret-tool lookup 失败 ({detail})"),
+                format!("secret-tool lookup failed ({detail})"),
             ))
         }
     }
@@ -532,7 +537,7 @@ mod platform {
             .map_err(|e| {
                 store_error(
                     SystemStoreErrorKind::Unavailable,
-                    format!("secret-tool 不可用: {e}"),
+                    format!("secret-tool unavailable: {e}"),
                 )
             })?;
         {
@@ -540,7 +545,7 @@ mod platform {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 store_error(
                     SystemStoreErrorKind::Unavailable,
-                    "secret-tool stdin 不可用",
+                    "secret-tool stdin unavailable",
                 )
             })?;
             let encoded = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -570,7 +575,7 @@ mod platform {
             };
             return Err(store_error(
                 kind,
-                format!("secret-tool store 失败 ({detail})"),
+                format!("secret-tool store failed ({detail})"),
             ));
         }
         Ok(key)
@@ -598,7 +603,7 @@ mod platform {
                     unsafe { CredFree(raw.cast()) };
                     return Err(store_error(
                         SystemStoreErrorKind::Corrupt,
-                        "Windows Credential Manager 主密钥长度无效",
+                        "Invalid Windows Credential Manager master key length",
                     ));
                 }
                 unsafe {
@@ -611,13 +616,13 @@ mod platform {
             if last == ERROR_NO_SUCH_LOGON_SESSION {
                 return Err(store_error(
                     SystemStoreErrorKind::Unavailable,
-                    format!("CredReadW 失败 (Win32 {last})"),
+                    format!("CredReadW failed (Win32 {last})"),
                 ));
             }
             if last != ERROR_NOT_FOUND {
                 return Err(store_error(
                     SystemStoreErrorKind::Denied,
-                    format!("CredReadW 失败 (Win32 {last})"),
+                    format!("CredReadW failed (Win32 {last})"),
                 ));
             }
             let mut key = [0u8; KEY_LEN];
@@ -647,7 +652,7 @@ mod platform {
                 let error = unsafe { GetLastError() };
                 return Err(store_error(
                     SystemStoreErrorKind::Denied,
-                    format!("CredWriteW 失败 (Win32 {error})"),
+                    format!("CredWriteW failed (Win32 {error})"),
                 ));
             }
             Ok(key)
@@ -682,7 +687,7 @@ mod platform {
         }
         Err(store_error(
             SystemStoreErrorKind::Corrupt,
-            "系统凭据库中的主密钥不是 256-bit 十六进制数据",
+            "Master key in system credential store is not 256-bit hex data",
         ))
     }
 }
@@ -697,7 +702,7 @@ mod platform {
         fn load_or_create_key(&self) -> Result<[u8; KEY_LEN]> {
             Err(store_error(
                 SystemStoreErrorKind::Unavailable,
-                "当前平台不支持系统凭据库",
+                "System credential store is not supported on this platform",
             ))
         }
     }
@@ -758,7 +763,7 @@ mod tests {
         let last = ciphertext.len() - 1;
         ciphertext[last] ^= 0xff;
         let error = good.decrypt(&ciphertext).unwrap_err().to_string();
-        assert!(error.contains("解密失败") || error.contains("损坏"));
+        assert!(error.contains("decryption failed") || error.contains("corrupted data"));
     }
 
     #[test]
@@ -781,7 +786,7 @@ mod tests {
         }
         let provider = SystemCryptoProvider::with_store(Arc::new(FailingStore));
         let error = provider.encrypt(b"secret").unwrap_err().to_string();
-        assert!(error.contains("OS 凭据库不可用"));
+        assert!(error.contains("OS credential store unavailable"));
         assert!(provider.decrypt(b"AGSPLAINplain").is_err());
     }
 
@@ -794,7 +799,7 @@ mod tests {
             .decrypt(&frame)
             .unwrap_err()
             .to_string()
-            .contains("方案"));
+            .contains("scheme"));
         assert!(provider.decrypt(&frame[..10]).is_err());
     }
 }

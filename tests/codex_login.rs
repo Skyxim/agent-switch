@@ -300,7 +300,7 @@ fn failures_cancel_without_changing_existing_account_or_leaking_auth() {
     let output = run_login(root, "fail", &["work"], Some(key));
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("官方 Codex 登录"),
+        String::from_utf8_lossy(&output.stderr).contains("Official Codex login"),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -353,7 +353,7 @@ fn unavailable_env_storage_fails_before_launching_codex() {
     assert!(!output.status.success(), "env without AGS_KEY must fail");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("AGS_KEY") || stderr.contains("写入"),
+        stderr.contains("AGS_KEY") || stderr.contains("write"),
         "stderr: {stderr}"
     );
     assert!(

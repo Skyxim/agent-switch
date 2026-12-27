@@ -29,7 +29,7 @@ use std::io::{self, IsTerminal, Write};
 /// 从交互式终端读取口令，期间关闭回显；不接受命令行密钥参数。
 pub fn prompt_password(is_export: bool) -> Result<String> {
     if cfg!(test) || !io::stdin().is_terminal() {
-        bail!("归档口令必须从交互式终端输入；不支持通过命令行参数提供密钥。");
+        bail!("Archive passphrase must be entered interactively from a terminal; passing keys via command-line arguments is not supported.");
     }
 
     if is_export {
@@ -57,7 +57,7 @@ fn read_password_no_echo(prompt: &str) -> Result<String> {
     drop(guard);
     println!();
     if read == 0 {
-        bail!("无法从终端读取口令");
+        bail!("Failed to read passphrase from terminal");
     }
     let value = value.trim_end_matches(&['\r', '\n'][..]).to_string();
     if value.is_empty() {
@@ -82,13 +82,19 @@ mod termios {
             let fd = io::stdin().as_raw_fd();
             let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
             if unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) } != 0 {
-                bail!("无法读取终端属性: {}", std::io::Error::last_os_error());
+                bail!(
+                    "Failed to read terminal attributes: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             let original = unsafe { term.assume_init() };
             let mut no_echo = original;
             no_echo.c_lflag &= !libc::ECHO;
             if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &no_echo) } != 0 {
-                bail!("无法关闭终端回显: {}", std::io::Error::last_os_error());
+                bail!(
+                    "Failed to disable terminal echo: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             Ok(Self { fd, original })
         }
@@ -119,14 +125,14 @@ mod win_console {
             let mut mode: u32 = 0;
             if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
                 bail!(
-                    "无法读取 Windows 控制台模式: {}",
+                    "Failed to read Windows console mode: {}",
                     std::io::Error::last_os_error()
                 );
             }
             let no_echo = mode & !ENABLE_ECHO_INPUT;
             if unsafe { SetConsoleMode(handle, no_echo) } == 0 {
                 bail!(
-                    "无法关闭 Windows 控制台回显: {}",
+                    "Failed to disable Windows console echo: {}",
                     std::io::Error::last_os_error()
                 );
             }
@@ -176,9 +182,9 @@ pub enum Commands {
         agent: Option<String>,
     },
 
-    /// 查看各 Codex 账号及当前 Antigravity 账号的用量
+    /// Display usage for each Codex account and the current Antigravity account
     Usage {
-        /// 指定 Agent（codex 或 agy，默认查询两者）
+        /// Target agent (codex or agy; defaults to both)
         agent: Option<String>,
     },
 
@@ -310,7 +316,7 @@ pub enum AgyCommands {
         name: String,
     },
 
-    /// 通过 agy 查看当前 Antigravity 账号的用量
+    /// Display usage for the current Antigravity account via agy
     Usage,
 }
 
@@ -322,7 +328,10 @@ mod tests {
     fn test_prompt_password_requires_interactive_terminal() {
         let res = prompt_password(false);
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("交互式终端"));
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("interactively from a terminal"));
     }
 
     #[test]

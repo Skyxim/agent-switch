@@ -88,12 +88,12 @@ impl CryptoProvider for FailingProvider {
 
     fn encrypt(&self, _plaintext: &[u8]) -> Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        bail!("synthetic OS 凭据库不可用")
+        bail!("synthetic OS credential store unavailable")
     }
 
     fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        bail!("synthetic OS 凭据库不可用")
+        bail!("synthetic OS credential store unavailable")
     }
 }
 
@@ -124,7 +124,11 @@ fn public_migration_preview_is_read_only_and_apply_migrates_legacy_frames() {
 
     let before = read_tree(base_dir);
     let plan = preview_migration_with_providers(base_dir, &target, Some(&old)).unwrap();
-    assert_eq!(read_tree(base_dir), before, "预览不得写入任何文件");
+    assert_eq!(
+        read_tree(base_dir),
+        before,
+        "preview must not write any files"
+    );
     assert!(plan.target_secure);
     assert!(!plan.has_issues());
     assert_eq!(plan.total_accounts, 3);
@@ -171,7 +175,9 @@ fn public_migration_blocks_legacy_aes_without_source_key_and_leaves_vault_unchan
     assert!(plan.has_issues());
 
     let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
-    assert!(error.to_string().contains("迁移前校验失败"));
+    assert!(error
+        .to_string()
+        .contains("Pre-migration validation failed"));
     assert!(!error.to_string().contains("synthetic-blocked-secret"));
     assert_eq!(read_tree(base_dir), before);
 }
@@ -191,7 +197,11 @@ fn public_migration_preview_does_not_touch_unavailable_target() {
         calls: calls.clone(),
     };
     let plan = preview_migration_with_providers(base_dir, &target, None).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "预览不得调用目标引擎");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "preview must not call the target engine"
+    );
     assert!(plan.target_secure);
     assert!(!plan.has_issues());
     assert_eq!(read_tree(base_dir), before);
@@ -199,9 +209,11 @@ fn public_migration_preview_does_not_touch_unavailable_target() {
     let error = apply_migration_with_providers(base_dir, &target, None).unwrap_err();
     assert!(
         calls.load(Ordering::SeqCst) >= 1,
-        "应用阶段必须实际触发目标 provider 自检"
+        "apply phase must actually trigger target provider self-check"
     );
-    assert!(error.to_string().contains("凭据库") || error.to_string().contains("不可用"));
+    assert!(
+        error.to_string().contains("credential store") || error.to_string().contains("unavailable")
+    );
     assert!(!error
         .to_string()
         .contains("synthetic-unavailable-preview-secret"));

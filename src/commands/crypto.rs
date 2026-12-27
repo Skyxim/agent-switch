@@ -9,7 +9,7 @@ pub fn handle_crypto(base_dir: &Path, cmd: CryptoCommands) -> Result<()> {
     match cmd {
         CryptoCommands::Migrate { preview, yes } => {
             if preview == yes {
-                anyhow::bail!("必须且只能指定 --preview 或 --yes");
+                anyhow::bail!("Exactly one of --preview or --yes must be specified");
             }
 
             let mode = if preview {
@@ -23,7 +23,7 @@ pub fn handle_crypto(base_dir: &Path, cmd: CryptoCommands) -> Result<()> {
             if !report.applied {
                 println!();
                 println!(
-                    "{} 未写入任何数据。确认后运行 `ags crypto migrate --yes`。",
+                    "{} No data was written. Run `ags crypto migrate --yes` after confirming.",
                     "Preview only:".yellow().bold()
                 );
                 return Ok(());
@@ -31,7 +31,7 @@ pub fn handle_crypto(base_dir: &Path, cmd: CryptoCommands) -> Result<()> {
 
             println!();
             println!(
-                "{} 已迁移并校验 {} 个账号、{} 个孤立快照、{} 份旧备份。",
+                "{} Migrated and verified {} accounts, {} orphan snapshots, {} legacy backups.",
                 "Migration complete:".green().bold(),
                 report.migrated_accounts,
                 report.migrated_orphans,

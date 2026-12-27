@@ -121,7 +121,7 @@ impl CryptoProvider for EnvCryptoProvider {
                 // 禁止把缺少密钥的环境引擎静默降级为明文写入。旧 AGSPLAIN
                 // 数据仍可由 decrypt 兼容读取；显式明文存储应选择 plain。
                 bail!(
-                    "env 存储引擎未设置 {}，拒绝新写入；请设置 {}，或显式设置 AGS_CRYPTO_PROVIDER=system",
+                    "env storage engine has no {} set; refusing new writes. Set {}, or explicitly set AGS_CRYPTO_PROVIDER=system",
                     ENV_VAR_NAME, ENV_VAR_NAME
                 );
             }
@@ -141,7 +141,7 @@ impl CryptoProvider for EnvCryptoProvider {
             let scheme = ciphertext[5];
             if scheme != SCHEME_ENV {
                 bail!(
-                    "AGSV1 帧方案 {} 不属于 env 存储引擎；请使用匹配的 provider（system 帧方案为 1）",
+                    "AGSV1 frame scheme {} does not belong to the env storage engine; use the matching provider (system frame scheme is 1)",
                     scheme
                 );
             }
@@ -206,7 +206,7 @@ mod tests {
         let plain = b"{\"user\":\"alice\"}";
         let error = provider.encrypt(plain).unwrap_err().to_string();
         assert!(error.contains("AGS_KEY"));
-        assert!(error.contains("拒绝新写入"));
+        assert!(error.contains("refusing new writes"));
 
         // 旧写入的 AGSPLAIN 与无帧头快照仍保持只读兼容。
         let mut framed = MAGIC_PLAIN.to_vec();

@@ -795,23 +795,23 @@ impl AgentApp for AgyAgent {
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
-                .context("无法启动 `agy`，请确认 Antigravity CLI 已安装且在 PATH 中")?;
+                .context("Failed to launch `agy`; make sure the Antigravity CLI is installed and on PATH")?;
 
             let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
                 .await
-                .context("等待 `agy -p /usage` 超时")?
-                .context("无法读取 Antigravity 用量报告")?;
+                .context("Timed out waiting for `agy -p /usage`")?
+                .context("Failed to read Antigravity usage report")?;
             if !output.status.success() {
                 bail!(
-                    "`agy -p /usage` 执行失败（{}），请直接运行该命令查看详情",
+                    "`agy -p /usage` failed ({}); run the command directly to see details",
                     output.status
                 );
             }
 
-            let text =
-                String::from_utf8(output.stdout).context("Antigravity 用量报告不是有效的 UTF-8")?;
+            let text = String::from_utf8(output.stdout)
+                .context("Antigravity usage report is not valid UTF-8")?;
             if text.trim().is_empty() {
-                bail!("`agy -p /usage` 未返回用量报告")
+                bail!("`agy -p /usage` returned no usage report")
             }
             Ok(UsageReport::Text(text))
         })
