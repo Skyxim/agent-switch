@@ -20,7 +20,7 @@ impl StoreEngine {
             "plain" | "none" => Ok(StoreEngine::Plain),
             "system" | "keyring" => Ok(StoreEngine::System),
             other => bail!(
-                "Unknown store engine '{}'. Supported engines: env, plain, system",
+                "Unknown store engine '{}'. Supported engines: env, plain (alias: none), system (alias: keyring)",
                 other
             ),
         }

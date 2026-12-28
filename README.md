@@ -109,6 +109,16 @@ ags import ./ags-backup.agx
 
 # 导入时如遇旧不兼容数据直接清理重置
 ags import ./ags-backup.agx --clean
+
+# ================= 存储方式迁移 =================
+# 预览从当前实际存储方式迁移到目标引擎（不写入凭据和配置）
+ags migrate system --preview   # 目标也支持 env / plain 及别名 keyring / none
+
+# 交互确认后迁移并持久化 config.json
+ags migrate env
+
+# 非交互环境中显式确认执行（默认不会自动写入）
+ags migrate plain --yes
 ```
 
 `ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。再次登录同一 ChatGPT 身份时会原子替换已有快照；失败或取消不会改动已有快照。

@@ -38,6 +38,32 @@ fn crypto_migrate_help_requires_explicit_preview_or_apply() {
 }
 
 #[test]
+fn top_level_migrate_help_documents_safe_workflow() {
+    let output = binary()
+        .args(["migrate", "--help"])
+        .output()
+        .expect("ags should start");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("system (alias: keyring), env, or plain (alias: none)"));
+    assert!(stdout.contains("--preview"));
+    assert!(stdout.contains("--yes"));
+}
+
+#[test]
+fn top_level_migrate_without_target_is_rejected_during_parsing() {
+    let output = binary()
+        .args(["migrate"])
+        .output()
+        .expect("ags should start");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ENGINE") || stderr.contains("required"));
+}
+
+#[test]
 fn crypto_migrate_without_mode_is_rejected_during_parsing() {
     let output = binary()
         .args(["crypto", "migrate"])

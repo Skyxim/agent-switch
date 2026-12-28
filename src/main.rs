@@ -1,6 +1,6 @@
 use agent_switch::commands::{
     handle_agy_command, handle_codex_command, handle_crypto, handle_export, handle_import,
-    handle_info, handle_list, handle_update, handle_usage, Cli, Commands,
+    handle_info, handle_list, handle_migrate, handle_update, handle_usage, Cli, Commands,
 };
 use agent_switch::config::{get_base_dir, load_global_config};
 use agent_switch::crypto::CryptoManager;
@@ -64,6 +64,10 @@ async fn run() -> Result<i32> {
         }
         Commands::Crypto { subcommand } => {
             handle_crypto(&base_dir, subcommand)?;
+            Ok(0)
+        }
+        Commands::Migrate(args) => {
+            handle_migrate(&base_dir, args)?;
             Ok(0)
         }
         Commands::Update(args) => {

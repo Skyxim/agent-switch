@@ -6,6 +6,7 @@ pub mod export;
 pub mod import;
 pub mod info;
 pub mod list;
+pub mod migrate;
 pub mod run;
 pub mod update;
 pub mod usage;
@@ -17,12 +18,13 @@ pub use export::{handle_export, ExportArgs};
 pub use import::{handle_import, ImportArgs};
 pub use info::handle_info;
 pub use list::handle_list;
+pub use migrate::{handle_migrate, handle_migrate_with_providers};
 pub use run::handle_codex_run;
 pub use update::{detect_install_source, handle_update, InstallSource, UpdateArgs};
 pub use usage::handle_usage;
 
 use anyhow::{bail, Result};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 
@@ -217,8 +219,26 @@ pub enum Commands {
         subcommand: CryptoCommands,
     },
 
+    /// Migrate credentials to another local storage engine and persist config
+    Migrate(MigrateArgs),
+
     /// Check and self-update to latest release from GitHub Releases
     Update(UpdateArgs),
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct MigrateArgs {
+    /// Target storage engine: system (alias: keyring), env, or plain (alias: none)
+    #[arg(value_name = "ENGINE")]
+    pub target: String,
+
+    /// Show migration scope and target config changes without writing data
+    #[arg(long, conflicts_with = "yes")]
+    pub preview: bool,
+
+    /// Apply the migration without interactive confirmation
+    #[arg(long, alias = "apply", conflicts_with = "preview")]
+    pub yes: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -576,5 +596,43 @@ mod tests {
 
         assert!(Cli::try_parse_from(["ags", "crypto", "migrate", "--preview", "--yes"]).is_err());
         assert!(Cli::try_parse_from(["ags", "crypto", "migrate"]).is_err());
+    }
+
+    #[test]
+    fn test_top_level_migrate_parses_target_aliases_and_modes() {
+        for (args, expected_target, expected_preview, expected_yes) in [
+            (vec!["ags", "migrate", "system"], "system", false, false),
+            (
+                vec!["ags", "migrate", "keyring", "--preview"],
+                "keyring",
+                true,
+                false,
+            ),
+            (vec!["ags", "migrate", "env", "--yes"], "env", false, true),
+            (
+                vec!["ags", "migrate", "none", "--apply"],
+                "none",
+                false,
+                true,
+            ),
+            (vec!["ags", "migrate", "plain"], "plain", false, false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Commands::Migrate(MigrateArgs {
+                    target,
+                    preview,
+                    yes,
+                }) => {
+                    assert_eq!(target, expected_target);
+                    assert_eq!(preview, expected_preview);
+                    assert_eq!(yes, expected_yes);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["ags", "migrate"]).is_err());
+        assert!(Cli::try_parse_from(["ags", "migrate", "plain", "--preview", "--yes"]).is_err());
     }
 }

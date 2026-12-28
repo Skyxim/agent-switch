@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
@@ -87,15 +87,27 @@ pub fn default_base_dir() -> PathBuf {
     get_base_dir()
 }
 
-pub fn load_global_config(base_dir: &Path) -> Result<GlobalConfig> {
+/// 仅读取 `config.json` 中持久化的配置，不应用 `AGS_CRYPTO_PROVIDER` 回退。
+pub fn load_persisted_config(base_dir: &Path) -> Result<Option<GlobalConfig>> {
     let path = base_dir.join("config.json");
     if !path.exists() {
-        return Ok(GlobalConfig::default());
+        return Ok(None);
+    }
+    if path.is_dir() {
+        bail!(
+            "Global config path is a directory, not a file: {}",
+            path.display()
+        );
     }
     let data = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read global config: {}", path.display()))?;
-    let mut config: GlobalConfig = serde_json::from_str(&data)
+    let config: GlobalConfig = serde_json::from_str(&data)
         .with_context(|| format!("Failed to parse global config: {}", path.display()))?;
+    Ok(Some(config))
+}
+
+pub fn load_global_config(base_dir: &Path) -> Result<GlobalConfig> {
+    let mut config = load_persisted_config(base_dir)?.unwrap_or_default();
     if config
         .crypto_provider
         .as_deref()

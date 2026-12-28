@@ -6,11 +6,11 @@
 
 use crate::agent::SUPPORTED_AGENT_IDS;
 use crate::archive::{ARCHIVE_MAGIC, RECOVERY_MAGIC};
-use crate::config::load_global_config;
+use crate::config::{load_global_config, load_persisted_config, GlobalConfig};
 use crate::crypto::env::EnvCryptoProvider;
-use crate::crypto::plain::MAGIC_PLAIN;
+use crate::crypto::plain::{PlaintextCryptoProvider, MAGIC_PLAIN};
 use crate::crypto::system::SystemCryptoProvider;
-use crate::crypto::{CryptoManager, CryptoProvider};
+use crate::crypto::{CryptoManager, CryptoProvider, StoreEngine};
 use crate::util::atomic_write;
 use crate::vault::{
     classify_snapshot, probe_provider_write, snapshot_aes_scheme, verify_provider_frame,
@@ -103,6 +103,43 @@ pub struct MigrationReport {
     pub migrated_backups: usize,
 }
 
+/// 通过实际快照帧头识别出的当前存储方式，不触碰系统凭据库或解密内容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedStorageSource {
+    Plain,
+    Env,
+    System,
+    Mixed,
+    Empty,
+    Unknown,
+}
+
+impl DetectedStorageSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Env => "env",
+            Self::System => "system",
+            Self::Mixed => "mixed",
+            Self::Empty => "empty",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// `ags migrate` 的只读预览信息，包含当前实际存储方式与目标配置差异。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliMigrationPreview {
+    pub plan: MigrationPlan,
+    pub detected_source: DetectedStorageSource,
+    pub source_provider: String,
+    pub source_description: String,
+    pub effective_provider: String,
+    pub persisted_provider: Option<String>,
+    pub same_engine: bool,
+    pub config_needs_update: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     AlreadySecure,
@@ -164,6 +201,174 @@ pub fn run_migration(base_dir: &Path, mode: MigrationMode) -> Result<MigrationRe
     }
 }
 
+/// 扫描快照帧头，识别当前实际存储方式。只读取本地文件，不访问密钥或系统凭据库。
+pub fn detect_storage_source(base_dir: &Path) -> Result<DetectedStorageSource> {
+    let mut kinds = BTreeSet::new();
+
+    for agent_id in SUPPORTED_AGENT_IDS {
+        let store = Store::new(base_dir.join(agent_id));
+        let mut files = Vec::new();
+        collect_files_recursive(&store.accounts_dir(), &mut files)?;
+        collect_files_recursive(&store.backups_dir(), &mut files)?;
+        files.sort();
+        for path in files {
+            let bytes = match fs::read(&path) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if bytes.starts_with(ARCHIVE_MAGIC) || bytes.starts_with(RECOVERY_MAGIC) {
+                continue;
+            }
+            let kind = match classify_snapshot(&bytes) {
+                SnapshotFrame::Plaintext | SnapshotFrame::Unframed => "plain",
+                SnapshotFrame::AesV1 => match snapshot_aes_scheme(&bytes) {
+                    Some(1) => "system",
+                    Some(2) => "env",
+                    _ => "unknown",
+                },
+            };
+            kinds.insert(kind);
+        }
+    }
+
+    match kinds.len() {
+        0 => Ok(DetectedStorageSource::Empty),
+        1 => match *kinds.iter().next().unwrap_or(&"unknown") {
+            "plain" => Ok(DetectedStorageSource::Plain),
+            "env" => Ok(DetectedStorageSource::Env),
+            "system" => Ok(DetectedStorageSource::System),
+            _ => Ok(DetectedStorageSource::Unknown),
+        },
+        _ => Ok(DetectedStorageSource::Mixed),
+    }
+}
+
+fn effective_provider_name(global_config: &GlobalConfig) -> String {
+    match global_config.crypto_provider.as_deref() {
+        None => StoreEngine::System.as_str().to_string(),
+        Some(value) => StoreEngine::parse(value.trim())
+            .map(|engine| engine.as_str().to_string())
+            .unwrap_or_else(|_| value.trim().to_string()),
+    }
+}
+
+fn persisted_provider_matches_target(
+    persisted: Option<&GlobalConfig>,
+    effective_provider: &str,
+    target_name: &str,
+) -> bool {
+    let Some(persisted) = persisted else {
+        return false;
+    };
+    let raw = persisted
+        .crypto_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match raw {
+        Some(value) => StoreEngine::parse(value)
+            .map(|engine| engine.as_str() == target_name)
+            .unwrap_or(false),
+        // 缺少 crypto_provider 时，只有默认 system 且没有环境覆盖才无需写配置。
+        None => effective_provider == target_name && target_name == StoreEngine::System.as_str(),
+    }
+}
+
+fn detected_source_provider(detected: DetectedStorageSource, current_provider: &str) -> String {
+    match detected {
+        DetectedStorageSource::Plain => "plain".to_string(),
+        DetectedStorageSource::Env => "env".to_string(),
+        DetectedStorageSource::System => "system".to_string(),
+        DetectedStorageSource::Mixed => "mixed".to_string(),
+        DetectedStorageSource::Empty => current_provider.to_string(),
+        DetectedStorageSource::Unknown => "unknown".to_string(),
+    }
+}
+
+fn detected_source_matches_target(
+    detected: DetectedStorageSource,
+    source_provider: &str,
+    target: &dyn CryptoProvider,
+) -> bool {
+    if !matches!(
+        detected,
+        DetectedStorageSource::Plain | DetectedStorageSource::Env | DetectedStorageSource::System
+    ) {
+        return false;
+    }
+    if source_provider != target.name() {
+        return false;
+    }
+    match detected {
+        DetectedStorageSource::System => matches!(target.name(), "system"),
+        DetectedStorageSource::Env => target.name() == "env" && target.is_encrypted_configured(),
+        DetectedStorageSource::Plain => target.name() == "plain",
+        _ => false,
+    }
+}
+
+fn detected_source_description(
+    detected: DetectedStorageSource,
+    source_system: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+) -> String {
+    match detected {
+        DetectedStorageSource::Plain => PlaintextCryptoProvider.description(),
+        DetectedStorageSource::Env => legacy_env
+            .map(|provider| provider.description())
+            .unwrap_or_else(|| {
+                "env [AES-256-GCM: AGS_KEY not set or unavailable for preview]".to_string()
+            }),
+        DetectedStorageSource::System => source_system.description(),
+        DetectedStorageSource::Mixed => {
+            "mixed storage formats; all snapshots will be converted to the target".to_string()
+        }
+        DetectedStorageSource::Empty => "no credential snapshots present".to_string(),
+        DetectedStorageSource::Unknown => "unrecognized credential frame".to_string(),
+    }
+}
+
+/// 针对显式目标引擎的只读预览，允许注入 system 源 provider 以避免测试触碰真实钥匙串。
+pub fn preview_cli_migration_with_sources(
+    base_dir: &Path,
+    target: &dyn CryptoProvider,
+    source_system: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+) -> Result<CliMigrationPreview> {
+    validate_target_provider(target)?;
+    let persisted_config = load_persisted_config(base_dir)?;
+    let effective_config = load_global_config(base_dir)?;
+    let effective_provider = effective_provider_name(&effective_config);
+    let detected = detect_storage_source(base_dir)?;
+    let source_provider = detected_source_provider(detected, &effective_provider);
+    let source_description = detected_source_description(detected, source_system, legacy_env);
+    let plan = preview_migration_with_sources(base_dir, target, source_system, legacy_env)?;
+    let same_engine = if detected == DetectedStorageSource::Empty {
+        effective_provider == target.name()
+    } else {
+        detected_source_matches_target(detected, &source_provider, target)
+    };
+    let persisted_provider = persisted_config
+        .as_ref()
+        .and_then(|config| config.crypto_provider.clone());
+    let config_needs_update = !persisted_provider_matches_target(
+        persisted_config.as_ref(),
+        effective_provider.as_str(),
+        target.name(),
+    );
+
+    Ok(CliMigrationPreview {
+        plan,
+        detected_source: detected,
+        source_provider,
+        source_description,
+        effective_provider,
+        persisted_provider,
+        same_engine,
+        config_needs_update,
+    })
+}
+
 /// 只读迁移预览。不会调用系统凭据库的写入路径，也不会创建主密钥。
 pub fn preview_migration_with_providers(
     base_dir: &Path,
@@ -214,12 +419,57 @@ pub fn apply_migration_with_sources(
     source_system: &dyn CryptoProvider,
     legacy_env: Option<&dyn CryptoProvider>,
 ) -> Result<MigrationReport> {
+    apply_migration_inner(
+        base_dir,
+        target,
+        source_system,
+        legacy_env,
+        "ags crypto migrate",
+        || Ok(()),
+    )
+}
+
+/// 与 [`apply_migration_with_sources`] 相同，但允许在快照写入并校验成功后执行
+/// 提交回调。回调失败时回滚已替换的快照，用于保持凭据与配置一致。
+pub fn apply_migration_with_sources_and_commit<F>(
+    base_dir: &Path,
+    target: &dyn CryptoProvider,
+    source_system: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+    preview_command: &str,
+    commit: F,
+) -> Result<MigrationReport>
+where
+    F: FnOnce() -> Result<()>,
+{
+    apply_migration_inner(
+        base_dir,
+        target,
+        source_system,
+        legacy_env,
+        preview_command,
+        commit,
+    )
+}
+
+fn apply_migration_inner<F>(
+    base_dir: &Path,
+    target: &dyn CryptoProvider,
+    source_system: &dyn CryptoProvider,
+    legacy_env: Option<&dyn CryptoProvider>,
+    preview_command: &str,
+    commit: F,
+) -> Result<MigrationReport>
+where
+    F: FnOnce() -> Result<()>,
+{
+    validate_target_provider(target)?;
     // 先做不触达系统钥匙串的确定性预检；若缺旧密钥、快照或目标不安全，
     // 必须在初始化系统主密钥之前中止。
     let work = scan_migration(base_dir, source_system, legacy_env, target, false)?;
     if work.summary.has_issues() {
         bail!(
-            "Pre-migration validation failed; no data was written: {}. Run `ags crypto migrate --preview` to inspect the issues.",
+            "Pre-migration validation failed; no data was written: {}. Run `{preview_command} --preview` to inspect the issues.",
             summarize_issues(&work.summary)
         );
     }
@@ -228,7 +478,7 @@ pub fn apply_migration_with_sources(
     let work = scan_migration(base_dir, source_system, legacy_env, target, true)?;
     if work.summary.has_issues() {
         bail!(
-            "Pre-migration validation failed; no data was written: {}. Run `ags crypto migrate --preview` to inspect the issues.",
+            "Pre-migration validation failed; no data was written: {}. Run `{preview_command} --preview` to inspect the issues.",
             summarize_issues(&work.summary)
         );
     }
@@ -358,6 +608,14 @@ pub fn apply_migration_with_sources(
         }
     }
 
+    if let Err(error) = commit() {
+        return fail_with_rollback(
+            &work.files,
+            &changed,
+            error.context("Failed to persist target configuration"),
+        );
+    }
+
     Ok(MigrationReport {
         plan: work.summary,
         applied: true,
@@ -365,6 +623,17 @@ pub fn apply_migration_with_sources(
         migrated_orphans,
         migrated_backups,
     })
+}
+
+fn validate_target_provider(target: &dyn CryptoProvider) -> Result<()> {
+    match target.name() {
+        "plain" | "system" | "env" => Ok(()),
+        other => bail!(
+            "Invalid target storage engine '{}': {}",
+            other,
+            target.description()
+        ),
+    }
 }
 
 fn ensure_target_usable(target: &dyn CryptoProvider) -> Result<()> {
@@ -738,6 +1007,10 @@ fn fail_with_rollback(
     changed: &[usize],
     error: anyhow::Error,
 ) -> Result<MigrationReport> {
+    if changed.is_empty() {
+        return Err(error.context("Migration failed; no credential snapshots were written"));
+    }
+
     let mut rollback_errors = Vec::new();
     for idx in changed.iter().rev() {
         let file = &files[*idx];

@@ -27,8 +27,19 @@ pub fn handle_info(base_dir: &Path, crypto: &dyn CryptoProvider) -> Result<()> {
     } else {
         crypto.name().cyan()
     };
+    let persisted_provider = crate::config::load_persisted_config(base_dir)
+        .ok()
+        .flatten()
+        .and_then(|config| config.crypto_provider);
 
     println!("Store Engine:     {}", engine_desc);
+    println!(
+        "Config Provider:  {}",
+        persisted_provider
+            .as_deref()
+            .unwrap_or("system (default)")
+            .cyan()
+    );
     println!("Supported:        system (default secure), env, plain");
     println!("Encryption State: {}", crypto.description().green());
     println!(
