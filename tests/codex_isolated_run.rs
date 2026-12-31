@@ -233,8 +233,8 @@ fn isolated_run_cli_passes_profile_only_to_tui_and_cleans_up_on_app_server_exit(
 
     let tui = tui_blocks[0];
     assert!(
-        tui.contains("<-c> <cli_auth_credentials_store=\"ephemeral\">"),
-        "tui block:\n{tui}"
+        !tui.contains("cli_auth_credentials_store"),
+        "remote TUI cannot receive config overrides:\n{tui}"
     );
     assert!(tui.contains("<--remote> <unix://"));
     assert!(tui.contains("<-p> <team> <resume> <--last>"));

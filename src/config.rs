@@ -11,6 +11,8 @@ pub struct GlobalConfig {
     pub crypto_provider: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub active_agents: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_warmup_model: Option<String>,
 }
 
 fn resolve_crypto_provider_from_env() -> Option<String> {
@@ -25,6 +27,7 @@ impl Default for GlobalConfig {
         Self {
             crypto_provider: resolve_crypto_provider_from_env(),
             active_agents: HashMap::new(),
+            codex_warmup_model: None,
         }
     }
 }
@@ -125,6 +128,18 @@ pub fn save_global_config(base_dir: &Path, config: &GlobalConfig) -> Result<()> 
     let content = serde_json::to_string_pretty(config)?;
     crate::util::atomic_write(&path, format!("{}\n", content).as_bytes())?;
     Ok(())
+}
+
+pub fn resolve_codex_warmup_model(config: &GlobalConfig) -> Result<String> {
+    let model = config
+        .codex_warmup_model
+        .as_deref()
+        .unwrap_or(crate::agent::codex_run::CODEX_WARMUP_DEFAULT_MODEL)
+        .trim();
+    if model.is_empty() || model.contains(['\r', '\n', '\0']) {
+        bail!("Configured Codex warmup model cannot be empty or contain control characters");
+    }
+    Ok(model.to_string())
 }
 
 #[cfg(test)]
@@ -383,5 +398,19 @@ pub mod tests {
 
         let cfg = load_global_config(temp.path()).unwrap();
         assert_eq!(cfg.crypto_provider.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn codex_warmup_model_defaults_overrides_and_rejects_invalid_values() {
+        let mut config = GlobalConfig::default();
+        assert_eq!(resolve_codex_warmup_model(&config).unwrap(), "gpt-6-luna");
+
+        config.codex_warmup_model = Some(" gpt-custom ".to_string());
+        assert_eq!(resolve_codex_warmup_model(&config).unwrap(), "gpt-custom");
+
+        for invalid in ["", "   ", "gpt\ncustom"] {
+            config.codex_warmup_model = Some(invalid.to_string());
+            assert!(resolve_codex_warmup_model(&config).is_err());
+        }
     }
 }

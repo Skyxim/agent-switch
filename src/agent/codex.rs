@@ -617,6 +617,21 @@ impl CodexAgent {
         Ok((access, tokens.account_id))
     }
 
+    /// 查询指定已保存账号的额度，复用现有 usage 查询实现，但不读取全局
+    /// `CODEX_HOME/auth.json`，避免预热流程混用当前桌面登录账号。
+    pub async fn query_saved_account_usage(
+        store: &Store,
+        crypto: &dyn CryptoProvider,
+        account_key: &str,
+    ) -> Result<CodexUsageResponse> {
+        let data = store
+            .read_account(account_key, crypto)
+            .context("Failed to load saved Codex account for quota readback")?;
+        let (access_token, account_id) = Self::extract_token_info(&data)?;
+        let client = reqwest::Client::new();
+        Self::fetch_single_account_quota(&client, &access_token, account_id.as_deref()).await
+    }
+
     pub fn display_usage_json(val: &serde_json::Value) {
         println!("{}", "Codex Quotas & Usage:".bold().cyan());
         Self::render_codex_account_quota(val);

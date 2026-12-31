@@ -1,26 +1,32 @@
 use crate::agent::codex_login::login_codex_account;
+use crate::agent::codex_run::{warmup_codex_account, CodexWarmupOutcome};
 use crate::agent::CodexAgent;
 use crate::commands::common::{
     execute_add, execute_current, execute_list, execute_rm, execute_switch, execute_usage,
 };
 use crate::commands::run::handle_codex_run;
 use crate::commands::CodexCommands;
+use crate::config::{resolve_codex_warmup_model, GlobalConfig};
 use crate::crypto::CryptoProvider;
-use crate::vault::Store;
-use anyhow::Result;
+use crate::vault::{Account, Registry, Store};
+use anyhow::{bail, Result};
+use colored::Colorize;
+use std::collections::HashSet;
 
 pub async fn handle_codex(
     store: &Store,
     crypto: &dyn CryptoProvider,
+    config: &GlobalConfig,
     cmd: CodexCommands,
 ) -> Result<i32> {
-    handle_codex_dispatch(store, crypto, cmd).await
+    handle_codex_dispatch(store, crypto, config, cmd).await
 }
 
 /// Handle Codex commands, including the `ags codex <account>` shorthand.
 pub async fn handle_codex_command(
     store: &Store,
     crypto: &dyn CryptoProvider,
+    config: &GlobalConfig,
     account: Option<String>,
     cmd: Option<CodexCommands>,
 ) -> Result<i32> {
@@ -30,12 +36,13 @@ pub async fn handle_codex_command(
         (None, None) => anyhow::bail!("Codex requires a subcommand or account query"),
         (Some(_), Some(_)) => anyhow::bail!("Codex account and subcommand cannot be used together"),
     };
-    handle_codex_dispatch(store, crypto, cmd).await
+    handle_codex_dispatch(store, crypto, config, cmd).await
 }
 
 async fn handle_codex_dispatch(
     store: &Store,
     crypto: &dyn CryptoProvider,
+    config: &GlobalConfig,
     cmd: CodexCommands,
 ) -> Result<i32> {
     let agent = CodexAgent::new();
@@ -75,6 +82,9 @@ async fn handle_codex_dispatch(
             execute_current(&agent, store)?;
             Ok(0)
         }
+        CodexCommands::Warmup { all, accounts } => {
+            handle_codex_warmup(store, crypto, config, all, &accounts).await
+        }
         CodexCommands::Rm { name } => {
             execute_rm(&agent, store, &name)?;
             Ok(0)
@@ -86,10 +96,195 @@ async fn handle_codex_dispatch(
     }
 }
 
+struct WarmupTarget {
+    key: String,
+    label: String,
+}
+
+fn find_warmup_account(registry: &Registry, query: &str) -> Result<usize> {
+    match registry.index_of(query) {
+        Some(index) => Ok(index),
+        None => registry.find(query),
+    }
+}
+
+fn warmup_target(account: &Account) -> WarmupTarget {
+    let label = account
+        .alias
+        .as_deref()
+        .filter(|alias| !alias.trim().is_empty())
+        .unwrap_or(&account.email)
+        .to_string();
+    WarmupTarget {
+        key: account.key.clone(),
+        label,
+    }
+}
+
+fn resolve_warmup_targets(
+    store: &Store,
+    requested: &[String],
+    all: bool,
+    config: &GlobalConfig,
+) -> Result<Vec<WarmupTarget>> {
+    let registry = store.load_registry()?;
+    if registry.accounts.is_empty() {
+        bail!("No saved Codex accounts. Use `ags codex add <name>` first");
+    }
+
+    if all {
+        return Ok(registry.accounts.iter().map(warmup_target).collect());
+    }
+
+    if !requested.is_empty() {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::with_capacity(requested.len());
+        for query in requested {
+            let query = query.trim();
+            if query.is_empty() {
+                bail!("Codex warmup account cannot be empty");
+            }
+            let index = find_warmup_account(&registry, query)?;
+            let account = &registry.accounts[index];
+            if seen.insert(account.key.clone()) {
+                targets.push(warmup_target(account));
+            }
+        }
+        return Ok(targets);
+    }
+
+    let configured = config.active_agents.get("codex").cloned();
+    if let Some(query) = configured.as_deref() {
+        if let Ok(index) = find_warmup_account(&registry, query) {
+            return Ok(vec![warmup_target(&registry.accounts[index])]);
+        }
+    }
+    if let Some(query) = registry.active.as_deref() {
+        let index = find_warmup_account(&registry, query)?;
+        return Ok(vec![warmup_target(&registry.accounts[index])]);
+    }
+    let Some(query) = configured else {
+        bail!(
+            "Select an account explicitly: `ags codex warmup <ACCOUNT>`. No default Codex account is configured."
+        );
+    };
+    bail!(
+        "Configured default Codex account '{}' is not saved; select one with `ags codex warmup <ACCOUNT>`",
+        query
+    );
+}
+
+async fn handle_codex_warmup(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    config: &GlobalConfig,
+    all: bool,
+    requested: &[String],
+) -> Result<i32> {
+    let targets = resolve_warmup_targets(store, requested, all, config)?;
+    let model = resolve_codex_warmup_model(config)?;
+    let batch_mode = all || requested.len() > 1;
+    let mut warmed = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
+
+    for (index, target) in targets.iter().enumerate() {
+        if batch_mode {
+            println!(
+                "\n[{}/{}] {}",
+                index + 1,
+                targets.len(),
+                target.label.bold()
+            );
+        }
+        match warmup_codex_account(store, crypto, &target.key, &model).await {
+            Ok(outcome) => {
+                match &outcome {
+                    CodexWarmupOutcome::RequestFailed(_) => failed += 1,
+                    CodexWarmupOutcome::WindowAlreadyActive { .. } => skipped += 1,
+                    CodexWarmupOutcome::WindowChanged { .. }
+                    | CodexWarmupOutcome::WindowUnchanged { .. } => warmed += 1,
+                }
+                render_warmup_outcome(&outcome);
+            }
+            Err(error) if batch_mode => {
+                failed += 1;
+                println!(
+                    "{} Codex warmup could not complete for {}: {}",
+                    "✗".red().bold(),
+                    target.label.bold(),
+                    error
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if batch_mode {
+        println!(
+            "\nCodex warmup batch finished: {} warmed, {} skipped, {} failed.",
+            warmed, skipped, failed
+        );
+    }
+    Ok(i32::from(failed > 0))
+}
+
+fn render_warmup_outcome(outcome: &CodexWarmupOutcome) {
+    match outcome {
+        CodexWarmupOutcome::RequestFailed(error) => {
+            println!(
+                "{} Codex warmup request failed: {}",
+                "✗".red().bold(),
+                error
+            );
+        }
+        CodexWarmupOutcome::WindowAlreadyActive { model, quota } => {
+            println!(
+                "{} Codex warmup skipped for {}; the 5h quota window is already counting down.",
+                "↷".cyan().bold(),
+                model.bold()
+            );
+            println!("  Current: {}", quota);
+        }
+        CodexWarmupOutcome::WindowChanged {
+            model,
+            before,
+            after,
+        } => {
+            println!(
+                "{} Codex warmup request succeeded with {}; the 5h quota window changed.",
+                "✓".green().bold(),
+                model.bold()
+            );
+            println!("  Before: {}", before);
+            println!("  After:  {}", after);
+        }
+        CodexWarmupOutcome::WindowUnchanged {
+            model,
+            before,
+            after,
+        } => {
+            println!(
+                "{} Codex warmup request succeeded with {}; no 5h quota window change was observed.",
+                "✓".green().bold(),
+                model.bold()
+            );
+            println!("  Before: {}", before);
+            println!("  After:  {}", after);
+        }
+    }
+    println!(
+        "  {}",
+        "Warmup only starts an idle window; it cannot reset quota already consumed.".dimmed()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::plain::PlaintextCryptoProvider;
+    use crate::vault::Registry;
+    use chrono::Utc;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -98,7 +293,66 @@ mod tests {
         let store = Store::new(dir.path().to_path_buf());
         let crypto = PlaintextCryptoProvider;
 
-        let res = handle_codex(&store, &crypto, CodexCommands::List).await;
+        let res = handle_codex(
+            &store,
+            &crypto,
+            &GlobalConfig::default(),
+            CodexCommands::List,
+        )
+        .await;
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn warmup_targets_support_all_and_deduplicate_explicit_accounts() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let mut registry = Registry::default();
+        for (key, alias, email) in [
+            ("codex:one", "one", "one@example.invalid"),
+            ("codex:two", "two", "two@example.invalid"),
+        ] {
+            registry.accounts.push(Account {
+                key: key.to_string(),
+                alias: Some(alias.to_string()),
+                email: email.to_string(),
+                plan: None,
+                mode: None,
+                added_at: Utc::now(),
+                updated_at: None,
+            });
+        }
+        registry.active = Some("codex:one".to_string());
+        store.save_registry(&registry).unwrap();
+        let mut config = GlobalConfig::default();
+
+        let all = resolve_warmup_targets(&store, &[], true, &config).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|target| target.label.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+
+        let requested = resolve_warmup_targets(
+            &store,
+            &["two".into(), "1".into(), "one".into()],
+            false,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            requested
+                .iter()
+                .map(|target| target.label.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "one"]
+        );
+
+        config
+            .active_agents
+            .insert("codex".to_string(), "missing".to_string());
+        let default = resolve_warmup_targets(&store, &[], false, &config).unwrap();
+        assert_eq!(default[0].label, "one");
     }
 }

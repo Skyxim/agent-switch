@@ -32,7 +32,7 @@ async fn run() -> Result<i32> {
             subcommand,
         } => {
             let store = Store::new(base_dir.join("codex"));
-            handle_codex_command(&store, &*crypto, account, subcommand).await
+            handle_codex_command(&store, &*crypto, &global_config, account, subcommand).await
         }
         Commands::Agy {
             account,

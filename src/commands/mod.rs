@@ -291,6 +291,23 @@ pub enum CodexCommands {
     /// Display details of current active Codex account
     Current,
 
+    /// Send isolated Hello World turns to start idle 5h quota windows
+    ///
+    /// Uses the saved account in a temporary app-server bridge without switching
+    /// the global active account or writing the real auth.json. Accounts whose
+    /// 5h window is already counting down are skipped. Multiple accounts run
+    /// sequentially, and `--all` targets every saved account.
+    Warmup {
+        /// Warm every saved Codex account sequentially
+        #[arg(long, conflicts_with = "accounts")]
+        all: bool,
+
+        /// Account aliases, emails, or 1-based indexes; omit to use the
+        /// configured active account
+        #[arg(value_name = "ACCOUNT", num_args = 0..)]
+        accounts: Vec<String>,
+    },
+
     /// Delete a saved Codex account
     #[command(alias = "remove")]
     Rm {
@@ -445,6 +462,32 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_codex_warmup_accepts_single_batch_and_all_accounts() {
+        for (args, expected_all, expected_accounts) in [
+            (vec!["ags", "codex", "warmup"], false, vec![]),
+            (vec!["ags", "codex", "warmup", "work"], false, vec!["work"]),
+            (
+                vec!["ags", "codex", "warmup", "work", "personal"],
+                false,
+                vec!["work", "personal"],
+            ),
+            (vec!["ags", "codex", "warmup", "--all"], true, vec![]),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Codex {
+                    account: None,
+                    subcommand: Some(CodexCommands::Warmup { all, accounts })
+                } if all == expected_all
+                    && accounts == expected_accounts
+            ));
+        }
+
+        assert!(Cli::try_parse_from(["ags", "codex", "warmup", "--all", "work"]).is_err());
     }
 
     #[test]

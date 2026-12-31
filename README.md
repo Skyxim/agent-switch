@@ -84,6 +84,8 @@ ags codex ls             # 列出已保存的 Codex 账号
 ags codex <name>         # 快捷切换账号（省略 switch；支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex sw <name>      # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex run <name>     # 以指定账号运行独立 Codex 会话（不切换全局 active）
+ags codex warmup [name]... [--all]
+                         # 预热一个、多个或全部账号；已有倒计时窗口会跳过
 ags codex current        # 查看当前活跃账号详情
 ags codex rm <name>      # 删除账号
 ags codex usage          # 查看 ChatGPT 配额与用量
@@ -122,6 +124,8 @@ ags migrate plain --yes
 ```
 
 `ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。再次登录同一 ChatGPT 身份时会原子替换已有快照；失败或取消不会改动已有快照。
+
+`ags codex warmup [ACCOUNT]...` 复用 `ags codex run` 的隔离认证桥接，以 `exec` 发送一次 `Hello World`，不保留持续会话，也不切换全局 active。未指定账号时仅使用已配置或注册表中保存的当前 Codex 账号；指定多个账号或使用 `--all` 时按顺序逐个执行，单个账号失败不会阻断其余账号。请求前会通过现有 Codex 额度查询检查 5h 窗口：窗口已有消耗，或正的重置倒计时已经短于完整 5h，就说明倒计时已经开始，直接跳过该账号；100% 可用且仍显示完整 5h 的全新窗口会执行预热。其余账号在请求前后分别回读额度，报告请求失败、窗口变化或窗口未变；预热不能重置已经消耗的额度。请求固定使用最低推理档；默认模型为 `gpt-6-luna`，可在 `${AGS_HOME:-~/.config/agent-switch}/config.json` 中设置 `codex_warmup_model` 覆盖。
 
 Antigravity 用量查询需要将官方 `agy` 加入 `PATH` 并先在 CLI 中登录。`ags agy usage`、`ags usage agy` 和 `ags usage` 都通过 `agy -p /usage` 获取当前登录账号的报告。 [Antigravity CLI 无交互模式](https://antigravity.google/docs/cli/headless/)
 

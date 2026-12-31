@@ -4,6 +4,7 @@
 //! 只把认证材料保存在内存中，并通过外部 app-server 的 `chatgptAuthTokens`
 //! 登录流程注入。桌面默认 `auth.json` 不会在本流程中被读取或改写。
 
+use crate::agent::CodexAgent;
 use crate::crypto::CryptoProvider;
 use crate::vault::{probe_provider_write, verify_provider_frame, Account, Store};
 use anyhow::{anyhow, bail, Context, Result};
@@ -38,6 +39,14 @@ use tokio_tungstenite::tungstenite::Message;
 /// 刷新回调；本模块只负责认证注入，其余协议行为交由原版 Codex。
 pub const MIN_SUPPORTED_CODEX_VERSION: (u64, u64, u64) = (0, 179, 0);
 
+/// 预热请求的默认模型；可用 AGS 配置覆盖。
+pub const CODEX_WARMUP_DEFAULT_MODEL: &str = "gpt-6-luna";
+/// 预热固定发送一次简短、无工具依赖的对话。
+pub const CODEX_WARMUP_PROMPT: &str = "Hello World";
+/// 预热固定使用最低推理档，避免消耗额外推理预算。
+pub const CODEX_WARMUP_REASONING_EFFORT: &str = "low";
+const CODEX_FIVE_HOUR_WINDOW_SECONDS: i64 = 18_000;
+
 /// 官方 OAuth 刷新入口。CLI 路径只使用该地址，不会被环境变量覆盖。
 pub const OFFICIAL_REFRESH_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
 /// Codex 官方公开 OAuth client id。
@@ -71,6 +80,27 @@ pub struct CodexRunOptions {
     pub refresh_client_id: Option<String>,
     pub socket_parent: Option<PathBuf>,
     pub print_identity: bool,
+}
+
+/// 一次性 Codex 预热的结果。请求成功后才会查询额度；额度回读独立返回，
+/// 以区分请求失败和窗口未变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexWarmupOutcome {
+    RequestFailed(String),
+    WindowAlreadyActive {
+        model: String,
+        quota: String,
+    },
+    WindowChanged {
+        model: String,
+        before: String,
+        after: String,
+    },
+    WindowUnchanged {
+        model: String,
+        before: String,
+        after: String,
+    },
 }
 
 impl CodexRunOptions {
@@ -176,7 +206,10 @@ pub async fn run_codex_isolated_with_options(
     options: CodexRunOptions,
 ) -> Result<i32> {
     let registry = store.load_registry()?;
-    let index = registry.find(query)?;
+    let index = match registry.index_of(query) {
+        Some(index) => index,
+        None => registry.find(query)?,
+    };
     let account = registry.accounts[index].clone();
     let raw = store.read_account(&account.key, crypto).with_context(|| {
         format!(
@@ -213,6 +246,174 @@ pub async fn run_codex_isolated_with_options(
     }
 
     run_isolated_bridge(store, &options, &coordinator, codex_args, codex_version).await
+}
+
+/// 用已保存账号执行一次隔离的非交互式 `codex exec` 预热请求，不保留会话，
+/// 也不切换全局 active 或写入真实 `CODEX_HOME/auth.json`。
+pub async fn warmup_codex_account(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    query: &str,
+    model: &str,
+) -> Result<CodexWarmupOutcome> {
+    let options = CodexRunOptions::from_environment()?;
+    warmup_codex_account_with_options(store, crypto, query, model, options).await
+}
+
+/// 可注入运行配置和额度查询实现的预热入口，供隔离测试使用。
+pub async fn warmup_codex_account_with_options(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    query: &str,
+    model: &str,
+    options: CodexRunOptions,
+) -> Result<CodexWarmupOutcome> {
+    let query_store = store.clone();
+    let run_store = store.clone();
+    warmup_codex_account_isolated(
+        store,
+        query,
+        model,
+        |key| {
+            let store = query_store.clone();
+            async move { CodexAgent::query_saved_account_usage(&store, crypto, &key).await }
+        },
+        |key, args| {
+            let store = run_store.clone();
+            async move {
+                run_codex_isolated_with_options(&store, crypto, &key, &args, options).await
+            }
+        },
+    )
+    .await
+}
+
+/// 预热的核心实现。额度读取与隔离调用均可注入，测试不会启动真实 Codex 或访问
+/// 网络；生产入口仍经由现有隔离运行与额度查询实现。
+async fn warmup_codex_account_isolated<QueryUsage, QueryFuture, RunRequest, RunFuture>(
+    store: &Store,
+    query: &str,
+    model: &str,
+    mut query_usage: QueryUsage,
+    run_request: RunRequest,
+) -> Result<CodexWarmupOutcome>
+where
+    QueryUsage: FnMut(String) -> QueryFuture,
+    QueryFuture: std::future::Future<Output = Result<crate::agent::dto::CodexUsageResponse>>,
+    RunRequest: FnOnce(String, Vec<String>) -> RunFuture,
+    RunFuture: std::future::Future<Output = Result<i32>>,
+{
+    let registry = store.load_registry()?;
+    let index = match registry.index_of(query) {
+        Some(index) => index,
+        None => registry.find(query)?,
+    };
+    let account = registry.accounts[index].clone();
+    let before = query_usage(account.key.clone()).await?;
+    if let Some(window) =
+        find_5h_window(&before).filter(|window| is_5h_window_counting_down(window))
+    {
+        return Ok(CodexWarmupOutcome::WindowAlreadyActive {
+            model: model.to_string(),
+            quota: quota_summary(Some(window)),
+        });
+    }
+    let args = warmup_exec_args(model);
+    match run_request(account.key.clone(), args).await {
+        Err(error) => Ok(CodexWarmupOutcome::RequestFailed(error.to_string())),
+        Ok(0) => {
+            let after = query_usage(account.key).await?;
+            classify_warmup_quota(&before, &after, model)
+        }
+        Ok(code) => Ok(CodexWarmupOutcome::RequestFailed(format!(
+            "Codex warmup exec exited with code {code}"
+        ))),
+    }
+}
+
+fn warmup_exec_args(model: &str) -> Vec<String> {
+    vec![
+        "exec".to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--effort".to_string(),
+        CODEX_WARMUP_REASONING_EFFORT.to_string(),
+        CODEX_WARMUP_PROMPT.to_string(),
+    ]
+}
+
+fn find_5h_window(
+    usage: &crate::agent::dto::CodexUsageResponse,
+) -> Option<&crate::agent::dto::CodexQuotaWindowDto> {
+    let rate = usage.rate_limit.as_ref()?;
+    [rate.primary_window.as_ref(), rate.secondary_window.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|window| window.effective_window_seconds() == Some(CODEX_FIVE_HOUR_WINDOW_SECONDS))
+}
+
+fn is_5h_window_counting_down(window: &crate::agent::dto::CodexQuotaWindowDto) -> bool {
+    window.reset_after_seconds.is_some_and(|seconds| {
+        seconds > 0
+            && (seconds < CODEX_FIVE_HOUR_WINDOW_SECONDS
+                || window.used_percent.unwrap_or(0.0) > 0.0)
+    })
+}
+
+fn classify_warmup_quota(
+    before: &crate::agent::dto::CodexUsageResponse,
+    after: &crate::agent::dto::CodexUsageResponse,
+    model: &str,
+) -> Result<CodexWarmupOutcome> {
+    let before_window = find_5h_window(before);
+    let after_window = find_5h_window(after);
+    let before_text = quota_summary(before_window);
+    let after_text = quota_summary(after_window);
+    let changed = match (before_window, after_window) {
+        (None, None) => false,
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some(before), Some(after)) => {
+            let used_changed = before.used_percent != after.used_percent;
+            let countdown_started =
+                !is_5h_window_counting_down(before) && is_5h_window_counting_down(after);
+            let reset_metadata_changed =
+                match (before.reset_after_seconds, after.reset_after_seconds) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => (a <= 0 && b > 0) || b > a.saturating_add(300),
+                    _ => true,
+                };
+            used_changed || countdown_started || reset_metadata_changed
+        }
+    };
+    if changed {
+        Ok(CodexWarmupOutcome::WindowChanged {
+            model: model.to_string(),
+            before: before_text,
+            after: after_text,
+        })
+    } else {
+        Ok(CodexWarmupOutcome::WindowUnchanged {
+            model: model.to_string(),
+            before: before_text,
+            after: after_text,
+        })
+    }
+}
+
+fn quota_summary(window: Option<&crate::agent::dto::CodexQuotaWindowDto>) -> String {
+    window
+        .map(|window| {
+            let used = window
+                .used_percent
+                .map(|value| format!("{value:.1}% used"))
+                .unwrap_or_else(|| "usage unknown".to_string());
+            let reset = window
+                .reset_after_seconds
+                .map(crate::model::format_resets_in_seconds)
+                .unwrap_or_else(|| "reset unknown".to_string());
+            format!("5h window: {used}, {reset}")
+        })
+        .unwrap_or_else(|| "no 5h window".to_string())
 }
 
 fn display_account(account: &Account) -> String {
@@ -1432,7 +1633,7 @@ fn build_tui_command(options: &CodexRunOptions, socket: &Path, codex_args: &[Str
 #[cfg(unix)]
 fn tui_command_from_base(mut command: Command, socket: &Path, codex_args: &[String]) -> Command {
     command
-        .args(["-c", "cli_auth_credentials_store=\"ephemeral\"", "--remote"])
+        .arg("--remote")
         .arg(format!("unix://{}", socket.display()));
     command.args(codex_args);
     command
@@ -1803,14 +2004,15 @@ async fn run_isolated_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::dto::{CodexQuotaWindowDto, CodexRateLimit, CodexUsageResponse};
     use crate::crypto::env::EnvCryptoProvider;
-    use crate::vault::{classify_snapshot, Account, SnapshotFrame, Store};
+    use crate::vault::{classify_snapshot, Account, Registry, SnapshotFrame, Store};
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, ReadBuf};
@@ -1871,6 +2073,209 @@ mod tests {
             added_at: Utc::now(),
             updated_at: None,
         }
+    }
+
+    fn synthetic_warmup_usage(
+        used_percent: f64,
+        reset_after_seconds: Option<i64>,
+    ) -> CodexUsageResponse {
+        CodexUsageResponse {
+            rate_limit: Some(CodexRateLimit {
+                primary_window: Some(CodexQuotaWindowDto {
+                    used_percent: Some(used_percent),
+                    limit_window_seconds: Some(18_000),
+                    window_seconds: None,
+                    reset_after_seconds,
+                }),
+                secondary_window: None,
+            }),
+            ..CodexUsageResponse::default()
+        }
+    }
+
+    fn warmup_test_store() -> (tempfile::TempDir, Store) {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().join("codex"));
+        let mut registry = Registry::default();
+        registry.accounts.push(synthetic_account(
+            "codex:synthetic-user",
+            "synthetic@example.invalid",
+        ));
+        store.save_registry(&registry).unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn warmup_uses_one_isolated_exec_and_reports_changed_window() {
+        let (_dir, store) = warmup_test_store();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let invocation = Arc::new(Mutex::new(None));
+        let query_calls = Arc::clone(&usage_calls);
+        let captured_invocation = Arc::clone(&invocation);
+
+        let outcome = warmup_codex_account_isolated(
+            &store,
+            "codex:synthetic-user",
+            "gpt-test",
+            move |_| {
+                let call = query_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(if call == 0 {
+                        synthetic_warmup_usage(0.0, None)
+                    } else {
+                        synthetic_warmup_usage(0.05, Some(17_990))
+                    })
+                }
+            },
+            move |key, args| {
+                *captured_invocation.lock().unwrap() = Some((key, args));
+                async move { Ok(0) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowChanged { model, .. } if model == "gpt-test"
+        ));
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
+
+        let (key, args) = invocation.lock().unwrap().clone().unwrap();
+        assert_eq!(key, "codex:synthetic-user");
+        assert_eq!(args.first().map(String::as_str), Some("exec"));
+        assert_eq!(args.last().map(String::as_str), Some("Hello World"));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "gpt-test"]));
+        assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]));
+        assert!(!args.iter().any(|arg| arg == "--web-search"));
+        assert!(!args.iter().any(|arg| arg == "--no-subagents"));
+        assert!(!args.iter().any(|arg| arg == "--service-tier"));
+        assert!(!args.iter().any(|arg| arg == "--reasoning-summary"));
+        assert!(!args.iter().any(|arg| arg == "--ephemeral"));
+        assert!(!args.iter().any(|arg| arg == "--sandbox"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "-p" || arg == "--profile" || arg == "resume"));
+    }
+
+    #[tokio::test]
+    async fn warmup_reports_unchanged_window_after_success() {
+        let (_dir, store) = warmup_test_store();
+        let usage = synthetic_warmup_usage(25.0, None);
+
+        let outcome = warmup_codex_account_isolated(
+            &store,
+            "synthetic",
+            "gpt-test",
+            move |_| {
+                let usage = usage.clone();
+                async move { Ok(usage) }
+            },
+            |_, _| async { Ok(0) },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowUnchanged { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn warmup_skips_an_already_counting_down_window() {
+        let (_dir, store) = warmup_test_store();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let run_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls = Arc::clone(&usage_calls);
+        let request_calls = Arc::clone(&run_calls);
+
+        let outcome = warmup_codex_account_isolated(
+            &store,
+            "synthetic",
+            "gpt-test",
+            move |_| {
+                query_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(synthetic_warmup_usage(25.0, Some(3_600))) }
+            },
+            move |_, _| {
+                request_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(0) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowAlreadyActive { model, .. } if model == "gpt-test"
+        ));
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(run_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn warmup_triggers_a_fresh_full_length_window() {
+        let (_dir, store) = warmup_test_store();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let run_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls = Arc::clone(&usage_calls);
+        let request_calls = Arc::clone(&run_calls);
+
+        let outcome = warmup_codex_account_isolated(
+            &store,
+            "synthetic",
+            "gpt-test",
+            move |_| {
+                let call = query_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(if call == 0 {
+                        synthetic_warmup_usage(0.0, Some(18_000))
+                    } else {
+                        synthetic_warmup_usage(0.0, Some(17_990))
+                    })
+                }
+            },
+            move |_, _| {
+                request_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(0) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowChanged { model, .. } if model == "gpt-test"
+        ));
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(run_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn warmup_request_failure_is_not_reported_as_unchanged_quota() {
+        let (_dir, store) = warmup_test_store();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls = Arc::clone(&usage_calls);
+
+        let outcome = warmup_codex_account_isolated(
+            &store,
+            "synthetic",
+            "gpt-test",
+            move |_| {
+                query_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(synthetic_warmup_usage(25.0, None)) }
+            },
+            |_, _| async { Ok(1) },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::RequestFailed(error) if error.contains("exited with code 1")
+        ));
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2083,6 +2488,9 @@ mod tests {
         assert!(tui_args
             .windows(2)
             .any(|pair| pair == ["--remote", "unix:///synthetic/ags.sock"]));
+        assert!(!tui_args
+            .iter()
+            .any(|arg| arg == "cli_auth_credentials_store=\"ephemeral\""));
         assert!(tui_args.windows(2).any(|pair| pair == ["-p", "team"]));
         assert!(tui_args.ends_with(&[
             "-p".to_string(),

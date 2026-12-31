@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `ags codex warmup [ACCOUNT]...`，可顺序预热一个、多个或全部保存账号；复用隔离 Codex 调用发送最低推理档的 `Hello World` 请求，跳过已有倒计时窗口，并在请求前后回读 5h 额度窗口。支持通过 `codex_warmup_model` 配置模型。
+
 ## [1.1.2] - 2026-12-27
 
 ### Fixed
