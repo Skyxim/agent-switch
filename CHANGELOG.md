@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.5] - 2027-01-01
+
+### Changed
+
+- `ags`、`ags codex`、`ags agy` 默认列出账号及实时额度，`--no-usage` 可跳过额度查询；保留原有 list、usage 与显式 help 命令。
+- 额度重置倒计时附带本地时区的实际重置时间，无法可靠计算时省略该时间。
+
+### Fixed
+
+- 预热复用 usage 的凭据选择、额度与重置时间查询逻辑，避免当前账号使用过期快照；单个账号失败不影响批量后续账号。
+
 ## [1.1.4] - 2027-01-01
 
 ### Added
