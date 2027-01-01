@@ -12,6 +12,7 @@ use crate::vault::{Account, Registry, Store};
 use anyhow::{bail, Result};
 use colored::Colorize;
 use std::collections::HashSet;
+use std::future::Future;
 
 pub async fn handle_codex(
     store: &Store,
@@ -185,6 +186,22 @@ async fn handle_codex_warmup(
     let targets = resolve_warmup_targets(store, requested, all, config)?;
     let model = resolve_codex_warmup_model(config)?;
     let batch_mode = all || requested.len() > 1;
+    run_warmup_targets(&targets, batch_mode, |key| {
+        let model = &model;
+        async move { warmup_codex_account(store, crypto, &key, model).await }
+    })
+    .await
+}
+
+async fn run_warmup_targets<F, Fut>(
+    targets: &[WarmupTarget],
+    batch_mode: bool,
+    mut warmup: F,
+) -> Result<i32>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<CodexWarmupOutcome>>,
+{
     let mut warmed = 0;
     let mut skipped = 0;
     let mut failed = 0;
@@ -198,7 +215,7 @@ async fn handle_codex_warmup(
                 target.label.bold()
             );
         }
-        match warmup_codex_account(store, crypto, &target.key, &model).await {
+        match warmup(target.key.clone()).await {
             Ok(outcome) => {
                 match &outcome {
                     CodexWarmupOutcome::RequestFailed(_) => failed += 1,
@@ -206,18 +223,16 @@ async fn handle_codex_warmup(
                     CodexWarmupOutcome::WindowChanged { .. }
                     | CodexWarmupOutcome::WindowUnchanged { .. } => warmed += 1,
                 }
-                render_warmup_outcome(&outcome);
+                render_warmup_outcome(&target.label, &outcome);
             }
-            Err(error) if batch_mode => {
+            Err(error) => {
+                let error = warmup_error(&target.label, error);
+                if !batch_mode {
+                    return Err(error);
+                }
                 failed += 1;
-                println!(
-                    "{} Codex warmup could not complete for {}: {}",
-                    "✗".red().bold(),
-                    target.label.bold(),
-                    error
-                );
+                println!("{} {error:#}", "✗".red().bold());
             }
-            Err(error) => return Err(error),
         }
     }
 
@@ -230,13 +245,21 @@ async fn handle_codex_warmup(
     Ok(i32::from(failed > 0))
 }
 
-fn render_warmup_outcome(outcome: &CodexWarmupOutcome) {
+fn warmup_error(label: &str, error: anyhow::Error) -> anyhow::Error {
+    error.context(format!("Codex warmup could not complete for {label}"))
+}
+
+fn warmup_request_failure(label: &str, error: &str) -> String {
+    format!("Codex warmup request failed for {label}: {error}")
+}
+
+fn render_warmup_outcome(label: &str, outcome: &CodexWarmupOutcome) {
     match outcome {
         CodexWarmupOutcome::RequestFailed(error) => {
             println!(
-                "{} Codex warmup request failed: {}",
+                "{} {}",
                 "✗".red().bold(),
-                error
+                warmup_request_failure(label, error)
             );
         }
         CodexWarmupOutcome::WindowAlreadyActive { model, quota } => {
@@ -302,6 +325,50 @@ mod tests {
         )
         .await;
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn warmup_batch_continues_after_account_failure() {
+        let targets = vec![
+            WarmupTarget {
+                key: "first".into(),
+                label: "first".into(),
+            },
+            WarmupTarget {
+                key: "second".into(),
+                label: "second".into(),
+            },
+        ];
+        let mut visited = Vec::new();
+        let result = run_warmup_targets(&targets, true, |key| {
+            visited.push(key.clone());
+            std::future::ready(if key == "first" {
+                Err(anyhow::anyhow!("HTTP 401"))
+            } else {
+                Ok(CodexWarmupOutcome::WindowAlreadyActive {
+                    model: "test-model".into(),
+                    quota: "test-quota".into(),
+                })
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(visited, ["first", "second"]);
+        assert_eq!(result, 1);
+    }
+
+    #[test]
+    fn warmup_failures_include_target_and_cause() {
+        for status in [401, 429] {
+            let cause = anyhow::anyhow!("HTTP {status}").context("Usage request failed");
+            let message = format!("{:#}", warmup_error("example", cause));
+            assert!(message.contains("example"));
+            assert!(message.contains(&status.to_string()));
+        }
+
+        let message = warmup_request_failure("example", "request exited with code 1");
+        assert!(message.contains("example"));
+        assert!(message.contains("request exited with code 1"));
     }
 
     #[test]

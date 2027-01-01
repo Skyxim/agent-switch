@@ -178,6 +178,9 @@ pub struct QuotaWindow {
     pub remaining_percent: f64,
     /// Used quota percentage (0.0 ~ 100.0)
     pub used_percent: f64,
+    /// API 返回的剩余秒数，供倒计时判断使用。
+    #[serde(skip)]
+    pub reset_after_seconds: Option<i64>,
     /// Legacy RFC3339 representation of the reset time.
     pub reset_time: Option<String>,
     /// Humanized relative time string, e.g. "resets in 4h 31m"
@@ -203,6 +206,7 @@ impl QuotaWindow {
             display_label: display_label.into(),
             remaining_percent: remaining_percent.clamp(0.0, 100.0),
             used_percent: used_percent.clamp(0.0, 100.0),
+            reset_after_seconds: None,
             reset_time,
             resets_in_text,
             reset_at,
@@ -224,6 +228,7 @@ impl QuotaWindow {
             display_label: display_label.into(),
             remaining_percent: remaining_percent.clamp(0.0, 100.0),
             used_percent: used_percent.clamp(0.0, 100.0),
+            reset_after_seconds: None,
             reset_time,
             resets_in_text,
             reset_at,

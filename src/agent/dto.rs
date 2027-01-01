@@ -106,6 +106,8 @@ pub struct CodexQuotaWindowDto {
     pub reset_at: Option<i64>,
 }
 
+pub(super) const FIVE_HOUR_SECONDS: i64 = 18_000;
+
 impl CodexQuotaWindowDto {
     /// Whether this window has valid rate limit or usage information.
     pub fn is_valid(&self) -> bool {
@@ -136,7 +138,7 @@ impl CodexQuotaWindowDto {
 
         let secs_opt = self.effective_window_seconds();
         let (window_type, display_label) = match secs_opt {
-            Some(18000) => ("5h".to_string(), "5h".to_string()),
+            Some(FIVE_HOUR_SECONDS) => ("5h".to_string(), "5h".to_string()),
             Some(604800) => ("weekly".to_string(), "Weekly".to_string()),
             Some(86400) => ("daily".to_string(), "Daily".to_string()),
             Some(2592000) => ("monthly".to_string(), "Monthly".to_string()),
@@ -195,18 +197,34 @@ impl CodexQuotaWindowDto {
             }
         });
 
-        Some(crate::model::QuotaWindow::with_reset(
+        let reset_after_s = self.reset_after_seconds.or_else(|| {
+            reset
+                .as_ref()
+                .map(|time| (time.at - observed_at).num_seconds())
+        });
+        let mut window = crate::model::QuotaWindow::with_reset(
             window_type,
             display_label,
             rem_pct,
             used_pct,
             reset,
             resets_in_text,
-        ))
+        );
+        window.reset_after_seconds = reset_after_s;
+        Some(window)
     }
 }
 
 impl CodexUsageResponse {
+    /// Iterate over the same valid windows used for quota display.
+    fn valid_windows(&self) -> impl Iterator<Item = &CodexQuotaWindowDto> {
+        self.rate_limit
+            .iter()
+            .flat_map(|rate| [rate.primary_window.as_ref(), rate.secondary_window.as_ref()])
+            .flatten()
+            .filter(|window| window.is_valid())
+    }
+
     /// Parse and sort quota windows from the response.
     pub fn parse_quota_windows(&self) -> Vec<crate::model::QuotaWindow> {
         self.parse_quota_windows_at(Utc::now())
@@ -217,23 +235,10 @@ impl CodexUsageResponse {
         &self,
         observed_at: DateTime<Utc>,
     ) -> Vec<crate::model::QuotaWindow> {
-        let mut quotas = Vec::new();
-        if let Some(rate_limit) = &self.rate_limit {
-            if let Some(primary) = &rate_limit.primary_window {
-                if primary.is_valid() {
-                    if let Some(qw) = primary.to_quota_window_at(observed_at) {
-                        quotas.push(qw);
-                    }
-                }
-            }
-            if let Some(secondary) = &rate_limit.secondary_window {
-                if secondary.is_valid() {
-                    if let Some(qw) = secondary.to_quota_window_at(observed_at) {
-                        quotas.push(qw);
-                    }
-                }
-            }
-        }
+        let mut quotas: Vec<_> = self
+            .valid_windows()
+            .filter_map(|window| window.to_quota_window_at(observed_at))
+            .collect();
 
         quotas.sort_by_key(|q| match q.window_type.as_str() {
             "5h" => 0,

@@ -2,7 +2,7 @@
 //!
 //! 该模块保持真实 `CODEX_HOME` 不变（配置、Skills、sessions 与数据库继续共享），
 //! 只把认证材料保存在内存中，并通过外部 app-server 的 `chatgptAuthTokens`
-//! 登录流程注入。桌面默认 `auth.json` 不会在本流程中被读取或改写。
+//! 登录流程注入。仅预热时可只读借用身份匹配的当前登录。
 
 use crate::agent::CodexAgent;
 use crate::crypto::CryptoProvider;
@@ -10,7 +10,7 @@ use crate::vault::{probe_provider_write, verify_provider_frame, Account, Store};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -45,7 +45,6 @@ pub const CODEX_WARMUP_DEFAULT_MODEL: &str = "gpt-6-luna";
 pub const CODEX_WARMUP_PROMPT: &str = "Hello World";
 /// 预热固定使用最低推理档，避免消耗额外推理预算。
 pub const CODEX_WARMUP_REASONING_EFFORT: &str = "low";
-const CODEX_FIVE_HOUR_WINDOW_SECONDS: i64 = 18_000;
 
 /// 官方 OAuth 刷新入口。CLI 路径只使用该地址，不会被环境变量覆盖。
 pub const OFFICIAL_REFRESH_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
@@ -205,19 +204,41 @@ pub async fn run_codex_isolated_with_options(
     codex_args: &[String],
     options: CodexRunOptions,
 ) -> Result<i32> {
+    let (account, _) = resolve_account(store, query)?;
+    run_account(store, crypto, &account, codex_args, options, None).await
+}
+
+fn resolve_account(store: &Store, query: &str) -> Result<(Account, Option<String>)> {
     let registry = store.load_registry()?;
     let index = match registry.index_of(query) {
         Some(index) => index,
         None => registry.find(query)?,
     };
     let account = registry.accounts[index].clone();
-    let raw = store.read_account(&account.key, crypto).with_context(|| {
-        format!(
-            "failed to load saved Codex account '{}'",
-            display_account(&account)
-        )
-    })?;
-    let snapshot = CredentialSnapshot::parse(&raw, Some(&account))?;
+    Ok((account, registry.active))
+}
+
+async fn run_account(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    account: &Account,
+    codex_args: &[String],
+    options: CodexRunOptions,
+    current: Option<&[u8]>,
+) -> Result<i32> {
+    let saved;
+    let raw = if let Some(raw) = current {
+        raw
+    } else {
+        saved = store.read_account(&account.key, crypto).with_context(|| {
+            format!(
+                "failed to load saved Codex account '{}'",
+                display_account(account)
+            )
+        })?;
+        &saved
+    };
+    let snapshot = CredentialSnapshot::parse(raw, Some(account))?;
 
     let endpoint = options
         .refresh_endpoint
@@ -228,20 +249,21 @@ pub async fn run_codex_isolated_with_options(
         .clone()
         .unwrap_or_else(|| OFFICIAL_OAUTH_CLIENT_ID.to_string());
 
-    let coordinator = RefreshCoordinator::new(
+    let mut coordinator = RefreshCoordinator::new(
         store.clone(),
         crypto,
-        &account,
+        account,
         snapshot,
         endpoint,
         client_id,
     )?;
 
+    coordinator.borrowed_login = current.is_some();
     let codex_version = check_codex_version(&options).await?;
     if options.print_identity {
         eprintln!(
             "Codex isolated session: {}",
-            coordinator.identity().describe_for_display(&account)
+            coordinator.identity().describe_for_display(account)
         );
     }
 
@@ -257,10 +279,20 @@ pub async fn warmup_codex_account(
     model: &str,
 ) -> Result<CodexWarmupOutcome> {
     let options = CodexRunOptions::from_environment()?;
-    warmup_codex_account_with_options(store, crypto, query, model, options).await
+    warmup_with_agent(
+        store,
+        crypto,
+        query,
+        model,
+        async move |account, args, current| {
+            run_account(store, crypto, account, &args, options, current).await
+        },
+        &CodexAgent::new(),
+        super::codex::USAGE_URL,
+    )
+    .await
 }
 
-/// 可注入运行配置和额度查询实现的预热入口，供隔离测试使用。
 pub async fn warmup_codex_account_with_options(
     store: &Store,
     crypto: &dyn CryptoProvider,
@@ -268,22 +300,47 @@ pub async fn warmup_codex_account_with_options(
     model: &str,
     options: CodexRunOptions,
 ) -> Result<CodexWarmupOutcome> {
-    let query_store = store.clone();
-    let run_store = store.clone();
-    warmup_codex_account_isolated(
+    let agent = CodexAgent::with_home(options.codex_home.clone());
+    warmup_with_agent(
         store,
+        crypto,
         query,
         model,
-        |key| {
-            let store = query_store.clone();
-            async move { CodexAgent::query_saved_account_usage(&store, crypto, &key).await }
+        async move |account, args, current| {
+            run_account(store, crypto, account, &args, options, current).await
         },
-        |key, args| {
-            let store = run_store.clone();
-            async move {
-                run_codex_isolated_with_options(&store, crypto, &key, &args, options).await
-            }
+        &agent,
+        super::codex::USAGE_URL,
+    )
+    .await
+}
+
+async fn warmup_with_agent(
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    query: &str,
+    model: &str,
+    run: impl AsyncFnOnce(&Account, Vec<String>, Option<&[u8]>) -> Result<i32>,
+    agent: &CodexAgent,
+    endpoint: &str,
+) -> Result<CodexWarmupOutcome> {
+    let (account, active) = resolve_account(store, query)?;
+    // 固定本次预热借用的登录，避免前后查询之间切换桌面账号。
+    let current = agent.current_for_account(&account.key, active.as_deref());
+    let client = reqwest::Client::new();
+    warmup_codex_account_isolated(
+        model,
+        || {
+            CodexAgent::query_account_usage(
+                &client,
+                endpoint,
+                store,
+                crypto,
+                &account.key,
+                current.as_deref(),
+            )
         },
+        |args| run(&account, args, current.as_deref()),
     )
     .await
 }
@@ -291,27 +348,26 @@ pub async fn warmup_codex_account_with_options(
 /// 预热的核心实现。额度读取与隔离调用均可注入，测试不会启动真实 Codex 或访问
 /// 网络；生产入口仍经由现有隔离运行与额度查询实现。
 async fn warmup_codex_account_isolated<QueryUsage, QueryFuture, RunRequest, RunFuture>(
-    store: &Store,
-    query: &str,
     model: &str,
     mut query_usage: QueryUsage,
     run_request: RunRequest,
 ) -> Result<CodexWarmupOutcome>
 where
-    QueryUsage: FnMut(String) -> QueryFuture,
-    QueryFuture: std::future::Future<Output = Result<crate::agent::dto::CodexUsageResponse>>,
-    RunRequest: FnOnce(String, Vec<String>) -> RunFuture,
+    QueryUsage: FnMut() -> QueryFuture,
+    QueryFuture: std::future::Future<
+        Output = Result<(crate::agent::dto::CodexUsageResponse, DateTime<Utc>)>,
+    >,
+    RunRequest: FnOnce(Vec<String>) -> RunFuture,
     RunFuture: std::future::Future<Output = Result<i32>>,
 {
-    let registry = store.load_registry()?;
-    let index = match registry.index_of(query) {
-        Some(index) => index,
-        None => registry.find(query)?,
-    };
-    let account = registry.accounts[index].clone();
-    let before = query_usage(account.key.clone()).await?;
-    if let Some(window) =
-        find_5h_window(&before).filter(|window| is_5h_window_counting_down(window))
+    let before = five_hour_window(
+        query_usage()
+            .await
+            .context("Pre-warmup quota check failed")?,
+    )?;
+    if let Some(window) = before
+        .as_ref()
+        .filter(|window| is_5h_window_counting_down(window))
     {
         return Ok(CodexWarmupOutcome::WindowAlreadyActive {
             model: model.to_string(),
@@ -319,11 +375,15 @@ where
         });
     }
     let args = warmup_exec_args(model);
-    match run_request(account.key.clone(), args).await {
-        Err(error) => Ok(CodexWarmupOutcome::RequestFailed(error.to_string())),
+    match run_request(args).await {
+        Err(error) => Ok(CodexWarmupOutcome::RequestFailed(format!("{error:#}"))),
         Ok(0) => {
-            let after = query_usage(account.key).await?;
-            classify_warmup_quota(&before, &after, model)
+            let after = five_hour_window(
+                query_usage()
+                    .await
+                    .context("Warmup executed but quota readback failed")?,
+            )?;
+            classify_warmup_quota(before.as_ref(), after.as_ref(), model)
         }
         Ok(code) => Ok(CodexWarmupOutcome::RequestFailed(format!(
             "Codex warmup exec exited with code {code}"
@@ -342,31 +402,29 @@ fn warmup_exec_args(model: &str) -> Vec<String> {
     ]
 }
 
-fn find_5h_window(
-    usage: &crate::agent::dto::CodexUsageResponse,
-) -> Option<&crate::agent::dto::CodexQuotaWindowDto> {
-    let rate = usage.rate_limit.as_ref()?;
-    [rate.primary_window.as_ref(), rate.secondary_window.as_ref()]
+fn five_hour_window(
+    (usage, observed_at): (crate::agent::dto::CodexUsageResponse, DateTime<Utc>),
+) -> Result<Option<crate::model::QuotaWindow>> {
+    let windows = usage.parse_quota_windows_at(observed_at);
+    if windows.is_empty() {
+        bail!("Codex usage response contains no valid quota windows");
+    }
+    Ok(windows
         .into_iter()
-        .flatten()
-        .find(|window| window.effective_window_seconds() == Some(CODEX_FIVE_HOUR_WINDOW_SECONDS))
+        .find(|window| window.window_type == "5h"))
 }
 
-fn is_5h_window_counting_down(window: &crate::agent::dto::CodexQuotaWindowDto) -> bool {
+fn is_5h_window_counting_down(window: &crate::model::QuotaWindow) -> bool {
     window.reset_after_seconds.is_some_and(|seconds| {
-        seconds > 0
-            && (seconds < CODEX_FIVE_HOUR_WINDOW_SECONDS
-                || window.used_percent.unwrap_or(0.0) > 0.0)
+        seconds > 0 && (seconds < super::dto::FIVE_HOUR_SECONDS || window.used_percent > 0.0)
     })
 }
 
 fn classify_warmup_quota(
-    before: &crate::agent::dto::CodexUsageResponse,
-    after: &crate::agent::dto::CodexUsageResponse,
+    before_window: Option<&crate::model::QuotaWindow>,
+    after_window: Option<&crate::model::QuotaWindow>,
     model: &str,
 ) -> Result<CodexWarmupOutcome> {
-    let before_window = find_5h_window(before);
-    let after_window = find_5h_window(after);
     let before_text = quota_summary(before_window);
     let after_text = quota_summary(after_window);
     let changed = match (before_window, after_window) {
@@ -400,18 +458,16 @@ fn classify_warmup_quota(
     }
 }
 
-fn quota_summary(window: Option<&crate::agent::dto::CodexQuotaWindowDto>) -> String {
+fn quota_summary(window: Option<&crate::model::QuotaWindow>) -> String {
     window
-        .map(|window| {
-            let used = window
-                .used_percent
-                .map(|value| format!("{value:.1}% used"))
-                .unwrap_or_else(|| "usage unknown".to_string());
-            let reset = window
-                .reset_after_seconds
-                .map(crate::model::format_resets_in_seconds)
+        .map(|quota| {
+            let reset = quota
+                .reset_display_text()
                 .unwrap_or_else(|| "reset unknown".to_string());
-            format!("5h window: {used}, {reset}")
+            format!(
+                "{} window: {:.1}% remaining, {reset}",
+                quota.display_label, quota.remaining_percent
+            )
         })
         .unwrap_or_else(|| "no 5h window".to_string())
 }
@@ -596,6 +652,13 @@ struct JwtIdentity {
     fedramp: bool,
 }
 
+pub(super) fn matches_account(raw: &[u8], key: &str) -> bool {
+    CredentialSnapshot::parse(raw, None).is_ok_and(|snapshot| {
+        let identity = snapshot.identity;
+        key == format!("codex:{}:{}", identity.account_id, identity.user_id)
+    })
+}
+
 impl CredentialSnapshot {
     fn parse(raw_bytes: &[u8], registry_account: Option<&Account>) -> Result<Self> {
         let raw: Value = serde_json::from_slice(raw_bytes)
@@ -642,25 +705,18 @@ impl CredentialSnapshot {
             id.as_ref().and_then(|v| v.account_id.as_deref()),
             tokens.account_id.as_deref(),
         )?;
-        let user_id = merge_required_claim(
-            "ChatGPT user id",
-            access.user_id.as_deref(),
-            id.as_ref().and_then(|v| v.user_id.as_deref()),
-            None,
-        )
-        .or_else(|_| {
-            // 旧 token 可能只有 sub；在没有 auth claim 时兼容。
-            access
-                .sub
-                .as_deref()
-                .or_else(|| id.as_ref().and_then(|v| v.sub.as_deref()))
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "saved Codex token has no ChatGPT user identity; re-login required"
-                    )
-                })
-        })?;
+        let id_user = id.as_ref().and_then(|v| v.user_id.as_deref());
+        // 仅在两份 token 都缺少用户 claim 时使用旧版 sub，身份冲突必须拒绝。
+        let user_id = if access.user_id.is_some() || id_user.is_some() {
+            merge_required_claim("ChatGPT user id", access.user_id.as_deref(), id_user, None)?
+        } else {
+            merge_required_claim(
+                "ChatGPT user identity",
+                access.sub.as_deref(),
+                id.as_ref().and_then(|v| v.sub.as_deref()),
+                None,
+            )?
+        };
 
         let access_email = access.email.clone();
         let id_email = id.as_ref().and_then(|v| v.email.clone());
@@ -925,6 +981,7 @@ struct RefreshCoordinator<'a> {
     client_id: String,
     identity: CodexIdentity,
     state: AsyncMutex<CredentialSnapshot>,
+    borrowed_login: bool,
     refresh_gate: AsyncMutex<()>,
 }
 
@@ -947,6 +1004,7 @@ impl<'a> RefreshCoordinator<'a> {
             client_id,
             identity,
             state: AsyncMutex::new(snapshot),
+            borrowed_login: false,
             refresh_gate: AsyncMutex::new(()),
         })
     }
@@ -965,6 +1023,10 @@ impl<'a> RefreshCoordinator<'a> {
 
     async fn refresh(&self, params: &Value) -> Result<Value> {
         validate_refresh_request(params, &self.identity)?;
+        // 桌面登录由 Codex 管理，不能消耗其刷新令牌或回退到旧快照。
+        if self.borrowed_login {
+            bail!("Codex warmup returned 401 Unauthorized: current login expired or invalid; sign in again");
+        }
         // 先记录发起刷新时看到的 access token，再串行化同账号刷新。
         // 若另一个所有者已在本进程或另一进程完成刷新，等待者会看到磁盘上的
         // 新 token 并直接采用，避免重复消耗 refresh token。
@@ -2078,47 +2140,286 @@ mod tests {
     fn synthetic_warmup_usage(
         used_percent: f64,
         reset_after_seconds: Option<i64>,
-    ) -> CodexUsageResponse {
-        CodexUsageResponse {
+    ) -> (CodexUsageResponse, DateTime<Utc>) {
+        (
+            CodexUsageResponse {
+                rate_limit: Some(CodexRateLimit {
+                    primary_window: Some(CodexQuotaWindowDto {
+                        used_percent: Some(used_percent),
+                        limit_window_seconds: Some(18_000),
+                        window_seconds: None,
+                        reset_after_seconds,
+                        reset_at: None,
+                    }),
+                    secondary_window: None,
+                }),
+                ..CodexUsageResponse::default()
+            },
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn warmup_uses_absolute_reset_from_the_same_usage_window() {
+        let observed_at = DateTime::parse_from_rfc3339("2027-01-01T15:55:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_at = observed_at + chrono::Duration::seconds(630);
+        let usage = CodexUsageResponse {
             rate_limit: Some(CodexRateLimit {
                 primary_window: Some(CodexQuotaWindowDto {
-                    used_percent: Some(used_percent),
+                    used_percent: Some(20.0),
                     limit_window_seconds: Some(18_000),
-                    window_seconds: None,
-                    reset_after_seconds,
-                    reset_at: None,
+                    reset_at: Some(reset_at.timestamp()),
+                    ..CodexQuotaWindowDto::default()
                 }),
                 secondary_window: None,
             }),
             ..CodexUsageResponse::default()
-        }
+        };
+        let displayed = usage.parse_quota_windows_at(observed_at).remove(0);
+        let window = five_hour_window((usage, observed_at)).unwrap().unwrap();
+        assert_eq!(window, displayed);
+        assert_eq!(window.reset_after_seconds, Some(630));
+        assert!(is_5h_window_counting_down(&window));
+        let plus_eight = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        assert_eq!(
+            window
+                .reset_display_text_in_timezone(&plus_eight)
+                .as_deref(),
+            Some("resets at 2027-01-02 00:05:30")
+        );
     }
 
-    fn warmup_test_store() -> (tempfile::TempDir, Store) {
+    #[tokio::test]
+    async fn warmup_and_usage_share_verified_login_and_reject_failed_preflight() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().join("codex"));
-        let mut registry = Registry::default();
-        registry.accounts.push(synthetic_account(
-            "codex:synthetic-user",
-            "synthetic@example.invalid",
-        ));
+        let crypto = EnvCryptoProvider::with_explicit_key(Some("synthetic-warmup-key"));
+        let agent = CodexAgent::with_home(dir.path().to_owned());
+        let email = "synthetic@example.invalid";
+        let key = "codex:workspace:user";
+        let registry = Registry {
+            active: Some(key.into()),
+            accounts: vec![synthetic_account(key, email)],
+            ..Registry::default()
+        };
         store.save_registry(&registry).unwrap();
-        (dir, store)
+        let old = synthetic_jwt("workspace", "user", email, "team");
+        let saved = synthetic_snapshot("workspace", "user", email, "team", &old, "old");
+        store.write_account(key, &saved, &crypto).unwrap();
+        let fresh = synthetic_jwt_with_signature("workspace", "user", email, "team", "fresh");
+        let current = synthetic_snapshot("workspace", "user", email, "team", &fresh, "current");
+        fs::write(agent.auth_path(), &current).unwrap();
+        assert!(agent
+            .current_for_account(key, Some("codex:other:user"))
+            .is_none());
+        assert!(agent
+            .current_for_account("codex:other:user", Some("codex:other:user"))
+            .is_none());
+
+        let mixed = synthetic_snapshot("workspace", "other", email, "team", &fresh, "current");
+        assert!(!matches_account(&mixed, key));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/usage", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, reset, expected) in [
+                (200, 18000, &fresh),
+                (200, 18000, &fresh),
+                (200, 17990, &fresh),
+                (401, 0, &fresh),
+                (429, 0, &fresh),
+                (200, 3600, &old),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                assert!(headers.contains(&format!("Bearer {expected}")));
+                assert!(headers
+                    .to_ascii_lowercase()
+                    .contains("chatgpt-account-id: workspace"));
+                let body = json!({"rate_limit":{"primary_window":{
+                    "limit_window_seconds":18000, "used_percent":0, "reset_after_seconds":reset
+                }}});
+                write_http_response(&mut socket, status, "mock", &body.to_string()).await;
+            }
+        });
+        let report = agent
+            .collect_usage_at(&store, &crypto, &endpoint)
+            .await
+            .unwrap();
+        assert!(report.accounts[0].error.is_none());
+        let outcome = warmup_with_agent(
+            &store,
+            &crypto,
+            "synthetic",
+            "test",
+            async |account, _, login| {
+                assert_eq!(account.key, key);
+                assert!(login == Some(current.as_slice()));
+                Ok(0)
+            },
+            &agent,
+            &endpoint,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, CodexWarmupOutcome::WindowChanged { .. }));
+        for status in ["401", "429"] {
+            let error = warmup_with_agent(
+                &store,
+                &crypto,
+                key,
+                "test",
+                async |_, _, _| panic!("failed quota read must stop before exec"),
+                &agent,
+                &endpoint,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(status));
+        }
+        assert_eq!(store.load_registry().unwrap(), registry);
+        // 当前文件仍匹配，但目标已非 active，只能使用保存的独立凭据。
+        store
+            .save_registry(&Registry {
+                active: None,
+                ..registry
+            })
+            .unwrap();
+        let outcome = warmup_with_agent(
+            &store,
+            &crypto,
+            key,
+            "test",
+            async |_, _, _| panic!("active window must skip exec"),
+            &agent,
+            &endpoint,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowAlreadyActive { .. }
+        ));
+        server.await.unwrap();
+        assert!(store.read_account(key, &crypto).unwrap() == saved);
+        assert!(fs::read(agent.auth_path()).unwrap() == current);
+    }
+
+    #[tokio::test]
+    async fn warmup_rejects_empty_windows_before_running() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request_calls = Arc::clone(&calls);
+        let result = warmup_codex_account_isolated(
+            "gpt-test",
+            || async {
+                Ok((
+                    CodexUsageResponse {
+                        rate_limit: Some(CodexRateLimit {
+                            primary_window: Some(CodexQuotaWindowDto::default()),
+                            secondary_window: None,
+                        }),
+                        ..CodexUsageResponse::default()
+                    },
+                    Utc::now(),
+                ))
+            },
+            move |_| {
+                request_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(0) }
+            },
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no valid quota windows"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn warmup_allows_weekly_only_and_finds_secondary_five_hour_window() {
+        let weekly = CodexQuotaWindowDto {
+            used_percent: Some(30.0),
+            window_seconds: Some(604_800),
+            ..CodexQuotaWindowDto::default()
+        };
+        let five_hour = CodexQuotaWindowDto {
+            used_percent: Some(25.5),
+            window_seconds: Some(18_000),
+            reset_after_seconds: Some(3_600),
+            ..CodexQuotaWindowDto::default()
+        };
+        let usage = CodexUsageResponse {
+            rate_limit: Some(CodexRateLimit {
+                primary_window: Some(weekly.clone()),
+                secondary_window: Some(five_hour),
+            }),
+            ..CodexUsageResponse::default()
+        };
+        let display = usage.parse_quota_windows();
+        let outcome = warmup_codex_account_isolated(
+            "gpt-test",
+            move || {
+                let usage = usage.clone();
+                async move { Ok((usage, Utc::now())) }
+            },
+            |_| async { panic!("active window must skip request") },
+        )
+        .await
+        .unwrap();
+        match outcome {
+            CodexWarmupOutcome::WindowAlreadyActive { quota, .. } => {
+                assert!(quota.contains(&format!("{:.1}% remaining", display[0].remaining_percent)));
+                assert!(quota.contains(display[0].resets_in_text.as_deref().unwrap()));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let weekly_usage = CodexUsageResponse {
+            rate_limit: Some(CodexRateLimit {
+                primary_window: Some(weekly),
+                secondary_window: None,
+            }),
+            ..CodexUsageResponse::default()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request_calls = Arc::clone(&calls);
+        let outcome = warmup_codex_account_isolated(
+            "gpt-test",
+            move || {
+                let usage = weekly_usage.clone();
+                async move { Ok((usage, Utc::now())) }
+            },
+            move |_| {
+                request_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(0) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CodexWarmupOutcome::WindowUnchanged { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn warmup_uses_one_isolated_exec_and_reports_changed_window() {
-        let (_dir, store) = warmup_test_store();
         let usage_calls = Arc::new(AtomicUsize::new(0));
         let invocation = Arc::new(Mutex::new(None));
         let query_calls = Arc::clone(&usage_calls);
         let captured_invocation = Arc::clone(&invocation);
 
         let outcome = warmup_codex_account_isolated(
-            &store,
-            "codex:synthetic-user",
             "gpt-test",
-            move |_| {
+            move || {
                 let call = query_calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     Ok(if call == 0 {
@@ -2128,8 +2429,8 @@ mod tests {
                     })
                 }
             },
-            move |key, args| {
-                *captured_invocation.lock().unwrap() = Some((key, args));
+            move |args| {
+                *captured_invocation.lock().unwrap() = Some(args);
                 async move { Ok(0) }
             },
         )
@@ -2142,8 +2443,7 @@ mod tests {
         ));
         assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
 
-        let (key, args) = invocation.lock().unwrap().clone().unwrap();
-        assert_eq!(key, "codex:synthetic-user");
+        let args = invocation.lock().unwrap().clone().unwrap();
         assert_eq!(args.first().map(String::as_str), Some("exec"));
         assert_eq!(args.last().map(String::as_str), Some("Hello World"));
         assert!(args.windows(2).any(|pair| pair == ["--model", "gpt-test"]));
@@ -2161,18 +2461,15 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_reports_unchanged_window_after_success() {
-        let (_dir, store) = warmup_test_store();
         let usage = synthetic_warmup_usage(25.0, None);
 
         let outcome = warmup_codex_account_isolated(
-            &store,
-            "synthetic",
             "gpt-test",
-            move |_| {
+            move || {
                 let usage = usage.clone();
                 async move { Ok(usage) }
             },
-            |_, _| async { Ok(0) },
+            |_| async { Ok(0) },
         )
         .await
         .unwrap();
@@ -2185,21 +2482,18 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_skips_an_already_counting_down_window() {
-        let (_dir, store) = warmup_test_store();
         let usage_calls = Arc::new(AtomicUsize::new(0));
         let run_calls = Arc::new(AtomicUsize::new(0));
         let query_calls = Arc::clone(&usage_calls);
         let request_calls = Arc::clone(&run_calls);
 
         let outcome = warmup_codex_account_isolated(
-            &store,
-            "synthetic",
             "gpt-test",
-            move |_| {
+            move || {
                 query_calls.fetch_add(1, Ordering::SeqCst);
                 async { Ok(synthetic_warmup_usage(25.0, Some(3_600))) }
             },
-            move |_, _| {
+            move |_| {
                 request_calls.fetch_add(1, Ordering::SeqCst);
                 async { Ok(0) }
             },
@@ -2217,17 +2511,14 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_triggers_a_fresh_full_length_window() {
-        let (_dir, store) = warmup_test_store();
         let usage_calls = Arc::new(AtomicUsize::new(0));
         let run_calls = Arc::new(AtomicUsize::new(0));
         let query_calls = Arc::clone(&usage_calls);
         let request_calls = Arc::clone(&run_calls);
 
         let outcome = warmup_codex_account_isolated(
-            &store,
-            "synthetic",
             "gpt-test",
-            move |_| {
+            move || {
                 let call = query_calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     Ok(if call == 0 {
@@ -2237,7 +2528,7 @@ mod tests {
                     })
                 }
             },
-            move |_, _| {
+            move |_| {
                 request_calls.fetch_add(1, Ordering::SeqCst);
                 async { Ok(0) }
             },
@@ -2255,19 +2546,16 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_request_failure_is_not_reported_as_unchanged_quota() {
-        let (_dir, store) = warmup_test_store();
         let usage_calls = Arc::new(AtomicUsize::new(0));
         let query_calls = Arc::clone(&usage_calls);
 
         let outcome = warmup_codex_account_isolated(
-            &store,
-            "synthetic",
             "gpt-test",
-            move |_| {
+            move || {
                 query_calls.fetch_add(1, Ordering::SeqCst);
                 async { Ok(synthetic_warmup_usage(25.0, None)) }
             },
-            |_, _| async { Ok(1) },
+            |_| async { Ok(1) },
         )
         .await
         .unwrap();
