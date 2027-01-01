@@ -5,7 +5,7 @@ use crate::commands::common::{
     execute_add, execute_current, execute_list, execute_rm, execute_switch, execute_usage,
 };
 use crate::commands::run::handle_codex_run;
-use crate::commands::CodexCommands;
+use crate::commands::{CodexCommands, ListOptions};
 use crate::config::{resolve_codex_warmup_model, GlobalConfig};
 use crate::crypto::CryptoProvider;
 use crate::vault::{Account, Registry, Store};
@@ -29,11 +29,12 @@ pub async fn handle_codex_command(
     config: &GlobalConfig,
     account: Option<String>,
     cmd: Option<CodexCommands>,
+    list: ListOptions,
 ) -> Result<i32> {
     let cmd = match (account, cmd) {
         (Some(account), None) => CodexCommands::Switch { name: account },
         (None, Some(cmd)) => cmd,
-        (None, None) => anyhow::bail!("Codex requires a subcommand or account query"),
+        (None, None) => CodexCommands::List(list),
         (Some(_), Some(_)) => anyhow::bail!("Codex account and subcommand cannot be used together"),
     };
     handle_codex_dispatch(store, crypto, config, cmd).await
@@ -67,8 +68,8 @@ async fn handle_codex_dispatch(
             }
             Ok(0)
         }
-        CodexCommands::List => {
-            execute_list(&agent, store, false)?;
+        CodexCommands::List(options) => {
+            execute_list(&agent, store, crypto, false, options.no_usage).await?;
             Ok(0)
         }
         CodexCommands::Switch { name } => {
@@ -297,7 +298,7 @@ mod tests {
             &store,
             &crypto,
             &GlobalConfig::default(),
-            CodexCommands::List,
+            CodexCommands::List(ListOptions::default()),
         )
         .await;
         assert!(res.is_ok());

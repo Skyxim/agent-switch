@@ -1,0 +1,177 @@
+#![cfg(unix)]
+
+use agent_switch::vault::{Account, Registry, Store};
+use chrono::Utc;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for (agent, key, email) in [
+            ("codex", "codex:test", "codex@example.com"),
+            ("agy", "google:agy@example.com", "agy@example.com"),
+        ] {
+            let store = Store::new(root.path().join("vault").join(agent));
+            let account = Account {
+                key: key.into(),
+                alias: Some(format!("{agent}-test")),
+                email: email.into(),
+                plan: Some("Test plan".into()),
+                mode: None,
+                added_at: Utc::now(),
+                updated_at: None,
+            };
+            let mut accounts = vec![account];
+            if agent == "agy" {
+                accounts.push(Account {
+                    key: "google:other@example.com".into(),
+                    alias: Some("other".into()),
+                    email: "other@example.com".into(),
+                    plan: None,
+                    mode: None,
+                    added_at: Utc::now(),
+                    updated_at: None,
+                });
+            }
+            let registry = Registry {
+                active: accounts.last().map(|account| account.key.clone()),
+                accounts,
+                ..Registry::default()
+            };
+            store.save_registry(&registry).unwrap();
+        }
+        let agy = root.path().join("agy");
+        fs::write(&agy, "#!/bin/sh\n[ \"$1\" = '-p' ] && [ \"$2\" = '/usage' ] && [ \"$#\" = 2 ] || exit 2\nprintf called >> \"$CALL_LOG\"\n[ ! -f \"$FAIL_FILE\" ] || exit 3\nprintf 'Synthetic Gemini quota 0%%\\n'\n").unwrap();
+        fs::set_permissions(agy, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root }
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        self.run_with_login(args, r#"{"id_token_email":"agy@example.com"}"#)
+    }
+
+    fn run_with_login(&self, args: &[&str], login: &str) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_ags"))
+            .args(args)
+            .env_clear()
+            .env("PATH", self.root.path())
+            .env("HOME", self.root.path())
+            .env("AGS_HOME", self.root.path().join("vault"))
+            .env("CODEX_HOME", self.root.path().join("codex"))
+            .env("ANTIGRAVITY_HOME", self.root.path().join("antigravity"))
+            .env("AGY_KEYRING_DATA", login)
+            .env("CALL_LOG", self.root.path().join("calls"))
+            .env("FAIL_FILE", self.root.path().join("fail"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn calls(&self) -> usize {
+        fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .matches("called")
+            .count()
+    }
+}
+
+#[test]
+fn default_and_explicit_lists_include_live_agy_usage() {
+    let f = Fixture::new();
+    for (index, args) in [
+        &[][..],
+        &["list"],
+        &["ls"],
+        &["agy"],
+        &["agy", "list"],
+        &["agy", "ls"],
+        &["list", "agy"],
+        &["ls", "agy"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = f.run(args);
+        assert!(out.contains("agy@example.com"), "{args:?}: {out}");
+        assert!(out.contains("#1 (current login)"), "{args:?}: {out}");
+        assert!(out.contains("#2 Not queried"), "{args:?}: {out}");
+        assert!(out.contains("Synthetic Gemini quota 0%"), "{args:?}: {out}");
+        assert_eq!(f.calls(), index + 1, "{args:?}");
+    }
+}
+
+#[test]
+fn unknown_login_does_not_assign_zero_quota_to_the_active_account() {
+    let f = Fixture::new();
+    let out = f.run_with_login(&["agy"], "{}");
+    assert_eq!(out.matches("Not queried").count(), 2);
+    assert!(out.contains("not matched to a saved account"));
+    assert_eq!(out.matches("Synthetic Gemini quota 0%").count(), 1);
+}
+
+#[test]
+fn agy_failure_keeps_the_account_list() {
+    let f = Fixture::new();
+    fs::write(f.root.path().join("fail"), b"").unwrap();
+    let out = f.run(&["agy"]);
+    assert!(out.contains("agy@example.com"), "{out}");
+    assert!(out.contains("other@example.com"), "{out}");
+    assert!(out.contains("Failed to query Antigravity usage"), "{out}");
+    assert_eq!(f.calls(), 1);
+}
+
+#[test]
+fn no_usage_skips_queries_for_all_list_entry_points() {
+    let f = Fixture::new();
+    for args in [
+        &["--no-usage"][..],
+        &["list", "--no-usage"],
+        &["ls", "--no-usage"],
+        &["codex", "--no-usage"],
+        &["codex", "list", "--no-usage"],
+        &["codex", "ls", "--no-usage"],
+        &["agy", "--no-usage"],
+        &["agy", "list", "--no-usage"],
+        &["agy", "ls", "--no-usage"],
+        &["list", "codex", "--no-usage"],
+        &["list", "agy", "--no-usage"],
+    ] {
+        let out = f.run(args);
+        assert!(out.contains("@example.com"), "{args:?}: {out}");
+        assert!(!out.contains("Synthetic Gemini quota"), "{args:?}: {out}");
+        assert!(!out.contains("Failed to query quota"), "{args:?}: {out}");
+        assert_eq!(f.calls(), 0, "{args:?}");
+    }
+}
+
+#[test]
+fn codex_lists_report_usage_errors_without_losing_accounts() {
+    let f = Fixture::new();
+    for args in [
+        &["codex"][..],
+        &["codex", "list"],
+        &["codex", "ls"],
+        &["list", "codex"],
+    ] {
+        let out = f.run(args);
+        assert_eq!(out.matches("codex@example.com").count(), 1);
+        assert!(
+            out.contains("#1 codex-test codex@example.com Test plan [*active]"),
+            "{args:?}: {out}"
+        );
+        assert!(out.contains("Failed to query quota"), "{args:?}: {out}");
+        assert_eq!(f.calls(), 0);
+    }
+}

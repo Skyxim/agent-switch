@@ -156,11 +156,22 @@ mod win_console {
 #[command(
     name = "ags",
     about = "Fast, encrypted CLI switcher for AI agent credentials (Codex & Antigravity)",
-    version
+    version,
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub list: ListOptions,
+
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ListOptions {
+    /// List local accounts without querying quota or launching agent CLIs
+    #[arg(long)]
+    pub no_usage: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -168,10 +179,12 @@ pub enum Commands {
     /// Manage Codex (ChatGPT) accounts or switch directly by account query
     ///
     /// Examples: `ags codex work`, `ags codex 1`, `ags codex -`
-    #[command(arg_required_else_help = true, args_conflicts_with_subcommands = true)]
+    #[command(args_conflicts_with_subcommands = true)]
     Codex {
+        #[command(flatten)]
+        list: ListOptions,
         /// Account alias, email, 1-based index, or '-'
-        #[arg(value_name = "ACCOUNT")]
+        #[arg(value_name = "ACCOUNT", conflicts_with = "no_usage")]
         account: Option<String>,
 
         #[command(subcommand)]
@@ -181,19 +194,23 @@ pub enum Commands {
     /// Manage Antigravity (agy) accounts or switch directly by account query
     ///
     /// Examples: `ags agy work`, `ags agy 1`, `ags agy -`
-    #[command(arg_required_else_help = true, args_conflicts_with_subcommands = true)]
+    #[command(args_conflicts_with_subcommands = true)]
     Agy {
+        #[command(flatten)]
+        list: ListOptions,
         /// Account alias, email, 1-based index, or '-'
-        #[arg(value_name = "ACCOUNT")]
+        #[arg(value_name = "ACCOUNT", conflicts_with = "no_usage")]
         account: Option<String>,
 
         #[command(subcommand)]
         subcommand: Option<AgyCommands>,
     },
 
-    /// List saved accounts across all agents or specified agent
+    /// List saved accounts with live usage (default for all agents)
     #[command(alias = "ls")]
     List {
+        #[command(flatten)]
+        list: ListOptions,
         /// Target agent (codex, agy; if omitted, lists all)
         agent: Option<String>,
     },
@@ -263,9 +280,9 @@ pub enum CodexCommands {
         device_auth: bool,
     },
 
-    /// List all saved Codex accounts
+    /// List saved Codex accounts with live usage (default)
     #[command(alias = "ls")]
-    List,
+    List(ListOptions),
 
     /// Switch the active Codex account (updates CODEX_HOME/auth.json)
     #[command(alias = "sw")]
@@ -346,9 +363,9 @@ pub enum AgyCommands {
         name: Option<String>,
     },
 
-    /// List all saved Antigravity accounts
+    /// List saved Antigravity accounts with current-login usage (default)
     #[command(alias = "ls")]
-    List,
+    List(ListOptions),
 
     /// Switch to a saved Antigravity account (supports alias, email, index, or '-' for previous)
     #[command(alias = "sw")]
@@ -414,8 +431,9 @@ mod tests {
         ])
         .unwrap();
 
-        match cli.command {
+        match cli.command.unwrap() {
             Commands::Codex {
+                list: _,
                 account: None,
                 subcommand: Some(CodexCommands::Run { name, codex_args }),
             } => {
@@ -439,6 +457,7 @@ mod tests {
             "codex",
             "use",
             "work",
+            "--no-usage",
             "--profile",
             "team",
             "--model",
@@ -446,8 +465,9 @@ mod tests {
         ])
         .unwrap();
 
-        match cli.command {
+        match cli.command.unwrap() {
             Commands::Codex {
+                list: _,
                 account: None,
                 subcommand: Some(CodexCommands::Run { name, codex_args }),
             } => {
@@ -457,7 +477,7 @@ mod tests {
                         .iter()
                         .map(|arg| arg.to_str().unwrap())
                         .collect::<Vec<_>>(),
-                    ["--profile", "team", "--model", "gpt-test"]
+                    ["--no-usage", "--profile", "team", "--model", "gpt-test"]
                 );
             }
             other => panic!("unexpected command: {other:?}"),
@@ -478,8 +498,9 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(matches!(
-                cli.command,
+                cli.command.unwrap(),
                 Commands::Codex {
+                    list: _,
                     account: None,
                     subcommand: Some(CodexCommands::Warmup { all, accounts })
                 } if all == expected_all
@@ -495,8 +516,9 @@ mod tests {
         for command_name in ["switch", "sw"] {
             let cli = Cli::try_parse_from(["ags", "codex", command_name, "work"]).unwrap();
             assert!(matches!(
-                cli.command,
+                cli.command.unwrap(),
                 Commands::Codex {
+                    list: _,
                     account: None,
                     subcommand: Some(CodexCommands::Switch { name })
                 } if name == "work"
@@ -509,8 +531,9 @@ mod tests {
         for command_name in ["switch", "sw"] {
             let cli = Cli::try_parse_from(["ags", "agy", command_name, "work"]).unwrap();
             assert!(matches!(
-                cli.command,
+                cli.command.unwrap(),
                 Commands::Agy {
+                    list: _,
                     account: None,
                     subcommand: Some(AgyCommands::Switch { name })
                 } if name == "work"
@@ -529,8 +552,9 @@ mod tests {
             (vec!["ags", "agy", "-"], "agy", "-"),
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            match cli.command {
+            match cli.command.unwrap() {
                 Commands::Codex {
+                    list: _,
                     account,
                     subcommand,
                 } => {
@@ -539,6 +563,7 @@ mod tests {
                     assert!(subcommand.is_none());
                 }
                 Commands::Agy {
+                    list: _,
                     account,
                     subcommand,
                 } => {
@@ -555,8 +580,9 @@ mod tests {
     fn test_direct_account_switch_preserves_existing_subcommands() {
         let cli = Cli::try_parse_from(["ags", "codex", "switch", "work"]).unwrap();
         assert!(matches!(
-            cli.command,
+            cli.command.unwrap(),
             Commands::Codex {
+                list: _,
                 account: None,
                 subcommand: Some(CodexCommands::Switch { name }),
             } if name == "work"
@@ -564,8 +590,9 @@ mod tests {
 
         let cli = Cli::try_parse_from(["ags", "agy", "sw", "work"]).unwrap();
         assert!(matches!(
-            cli.command,
+            cli.command.unwrap(),
             Commands::Agy {
+                list: _,
                 account: None,
                 subcommand: Some(AgyCommands::Switch { name }),
             } if name == "work"
@@ -573,18 +600,45 @@ mod tests {
     }
 
     #[test]
-    fn test_codex_and_agy_without_arguments_show_help_and_exit_two() {
+    fn test_default_lists_and_local_options() {
+        let cli = Cli::try_parse_from(["ags"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(!cli.list.no_usage);
         for agent in ["codex", "agy"] {
-            let err =
-                Cli::try_parse_from(["ags", agent]).expect_err("missing argument must show help");
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            );
-            assert_eq!(err.exit_code(), 2);
-            let help = err.to_string();
-            assert!(help.contains("Commands:"));
-            assert!(help.contains("ACCOUNT"));
+            let cli = Cli::try_parse_from(["ags", agent, "--no-usage"]).unwrap();
+            match cli.command.unwrap() {
+                Commands::Codex {
+                    account: None,
+                    subcommand: None,
+                    list,
+                }
+                | Commands::Agy {
+                    account: None,
+                    subcommand: None,
+                    list,
+                } => assert!(list.no_usage),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        for args in [
+            "ags usage --no-usage",
+            "ags agy work --no-usage",
+            "ags --no-usage usage",
+        ] {
+            assert!(Cli::try_parse_from(args.split_whitespace()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_explicit_help_remains_available() {
+        for args in [
+            vec!["ags", "--help"],
+            vec!["ags", "-h"],
+            vec!["ags", "help"],
+        ] {
+            let err = Cli::try_parse_from(args).expect_err("explicit help must be rendered");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+            assert!(err.to_string().contains("Usage: ags"));
         }
     }
 
@@ -617,7 +671,7 @@ mod tests {
     fn test_crypto_migrate_requires_preview_or_yes_modes() {
         let preview = Cli::try_parse_from(["ags", "crypto", "migrate", "--preview"]).unwrap();
         assert!(matches!(
-            preview.command,
+            preview.command.unwrap(),
             Commands::Crypto {
                 subcommand: CryptoCommands::Migrate {
                     preview: true,
@@ -628,7 +682,7 @@ mod tests {
 
         let apply = Cli::try_parse_from(["ags", "crypto", "migrate", "--yes"]).unwrap();
         assert!(matches!(
-            apply.command,
+            apply.command.unwrap(),
             Commands::Crypto {
                 subcommand: CryptoCommands::Migrate {
                     preview: false,
@@ -661,7 +715,7 @@ mod tests {
             (vec!["ags", "migrate", "plain"], "plain", false, false),
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            match cli.command {
+            match cli.command.unwrap() {
                 Commands::Migrate(MigrateArgs {
                     target,
                     preview,

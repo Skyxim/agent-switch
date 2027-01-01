@@ -1014,9 +1014,13 @@ mod tests {
             InstallSource::DevBuild
         );
 
-        // Standalone paths
+        // The host's /usr/local/bin/ags may be a Homebrew symlink.
+        let dir = tempdir().unwrap();
+        let standalone = dir.path().join("usr/local/bin/ags");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, b"").unwrap();
         assert_eq!(
-            detect_install_source(Path::new("/usr/local/bin/ags")),
+            detect_install_source(&standalone),
             InstallSource::Standalone
         );
         assert_eq!(

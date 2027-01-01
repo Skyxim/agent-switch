@@ -91,15 +91,27 @@ fn codex_help_distinguishes_global_switch_from_isolated_run() {
 }
 
 #[test]
-fn codex_and_agy_without_arguments_show_help_and_fail() {
+fn codex_and_agy_without_arguments_list_accounts() {
+    let dir = tempfile::tempdir().unwrap();
     for agent in ["codex", "agy"] {
-        let output = binary().args([agent]).output().expect("ags should start");
+        let output = binary()
+            .args([agent, "--no-usage"])
+            .env("AGS_HOME", dir.path())
+            .output()
+            .expect("ags should start");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("No saved"));
+    }
+}
 
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("Commands:"));
-        assert!(stderr.contains("ACCOUNT"));
+#[test]
+fn help_documents_default_lists_and_no_usage() {
+    for args in [&["--help"][..], &["codex", "--help"], &["agy", "--help"]] {
+        let output = binary().args(args).output().expect("ags should start");
+        assert!(output.status.success());
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(help.contains("--no-usage"));
+        assert!(help.contains("usage"));
     }
 }
 

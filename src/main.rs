@@ -27,50 +27,56 @@ async fn run() -> Result<i32> {
     let crypto = CryptoManager::get_provider(global_config.crypto_provider.as_deref());
 
     match cli.command {
-        Commands::Codex {
+        Some(Commands::Codex {
             account,
             subcommand,
-        } => {
+            list,
+        }) => {
             let store = Store::new(base_dir.join("codex"));
-            handle_codex_command(&store, &*crypto, &global_config, account, subcommand).await
+            handle_codex_command(&store, &*crypto, &global_config, account, subcommand, list).await
         }
-        Commands::Agy {
+        Some(Commands::Agy {
             account,
             subcommand,
-        } => {
+            list,
+        }) => {
             let store = Store::new(base_dir.join("agy"));
-            handle_agy_command(&store, &*crypto, account, subcommand).await?;
+            handle_agy_command(&store, &*crypto, account, subcommand, list).await?;
             Ok(0)
         }
-        Commands::List { agent } => {
-            handle_list(&base_dir, agent.as_deref())?;
+        Some(Commands::List { agent, list }) => {
+            handle_list(&base_dir, &*crypto, agent.as_deref(), list.no_usage).await?;
             Ok(0)
         }
-        Commands::Usage { agent } => {
+        None => {
+            handle_list(&base_dir, &*crypto, None, cli.list.no_usage).await?;
+            Ok(0)
+        }
+        Some(Commands::Usage { agent }) => {
             handle_usage(&base_dir, &*crypto, agent.as_deref()).await?;
             Ok(0)
         }
-        Commands::Info => {
+        Some(Commands::Info) => {
             handle_info(&base_dir, &*crypto)?;
             Ok(0)
         }
-        Commands::Export(args) => {
+        Some(Commands::Export(args)) => {
             handle_export(&base_dir, args)?;
             Ok(0)
         }
-        Commands::Import(args) => {
+        Some(Commands::Import(args)) => {
             handle_import(&base_dir, args)?;
             Ok(0)
         }
-        Commands::Crypto { subcommand } => {
+        Some(Commands::Crypto { subcommand }) => {
             handle_crypto(&base_dir, subcommand)?;
             Ok(0)
         }
-        Commands::Migrate(args) => {
+        Some(Commands::Migrate(args)) => {
             handle_migrate(&base_dir, args)?;
             Ok(0)
         }
-        Commands::Update(args) => {
+        Some(Commands::Update(args)) => {
             handle_update(args).await?;
             Ok(0)
         }

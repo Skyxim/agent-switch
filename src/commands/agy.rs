@@ -2,7 +2,7 @@ use crate::agent::AgyAgent;
 use crate::commands::common::{
     execute_add, execute_current, execute_list, execute_rm, execute_switch, execute_usage,
 };
-use crate::commands::AgyCommands;
+use crate::commands::{AgyCommands, ListOptions};
 use crate::crypto::CryptoProvider;
 use crate::vault::Store;
 use anyhow::Result;
@@ -21,10 +21,11 @@ pub async fn handle_agy_command(
     crypto: &dyn CryptoProvider,
     account: Option<String>,
     cmd: Option<AgyCommands>,
+    list: ListOptions,
 ) -> Result<()> {
     let cmd = match resolve_agy_command(account, cmd)? {
         Some(cmd) => cmd,
-        None => anyhow::bail!("Antigravity requires a subcommand or account query"),
+        None => AgyCommands::List(list),
     };
     handle_agy_dispatch(store, crypto, cmd).await
 }
@@ -51,7 +52,9 @@ async fn handle_agy_dispatch(
     let agent = AgyAgent::new();
     match cmd {
         AgyCommands::Add { name } => execute_add(&agent, store, crypto, name.as_deref()),
-        AgyCommands::List => execute_list(&agent, store, false),
+        AgyCommands::List(options) => {
+            execute_list(&agent, store, crypto, false, options.no_usage).await
+        }
         AgyCommands::Switch { name } => execute_switch(&agent, store, crypto, &name),
         AgyCommands::Current => execute_current(&agent, store),
         AgyCommands::Rm { name } => execute_rm(&agent, store, &name),
@@ -82,12 +85,14 @@ mod tests {
             Some(AgyCommands::Switch { name }) if name == "work"
         ));
         assert!(matches!(
-            resolve_agy_command(None, Some(AgyCommands::List)).unwrap(),
-            Some(AgyCommands::List)
+            resolve_agy_command(None, Some(AgyCommands::List(ListOptions::default()))).unwrap(),
+            Some(AgyCommands::List(_))
         ));
-        assert!(
-            resolve_agy_command(Some("personal".to_string()), Some(AgyCommands::List)).is_err()
-        );
+        assert!(resolve_agy_command(
+            Some("personal".to_string()),
+            Some(AgyCommands::List(ListOptions::default()))
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -96,7 +101,7 @@ mod tests {
         let store = Store::new(dir.path().to_path_buf());
         let crypto = PlaintextCryptoProvider;
 
-        let res = handle_agy(&store, &crypto, AgyCommands::List).await;
+        let res = handle_agy(&store, &crypto, AgyCommands::List(ListOptions::default())).await;
         assert!(res.is_ok());
     }
 }

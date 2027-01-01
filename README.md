@@ -76,11 +76,18 @@ brew install skyxim/tap/agent-switch
 # 查看当前环境与账号状态
 ags info
 
+# 列出全部账号及实时额度（list 和 ls 等价）
+ags
+ags list
+ags ls --no-usage        # 只读取本地账号，跳过额度查询
+ags --help               # 查看帮助（也支持 ags help、ags -h）
+
 # ==================== Codex ====================
 ags codex add [alias]    # 保存当前 ~/.codex/auth.json 凭证
 ags codex login [alias] [--device-auth]
                          # 在隔离 CODEX_HOME 中调用官方 codex login 并导入加密保存
-ags codex ls             # 列出已保存的 Codex 账号
+ags codex                # 列出已保存的 Codex 账号及实时额度
+ags codex ls             # 同 ags codex，也支持 list 和 --no-usage
 ags codex <name>         # 快捷切换账号（省略 switch；支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex sw <name>      # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
 ags codex run <name>     # 以指定账号运行独立 Codex 会话（不切换全局 active）
@@ -92,7 +99,8 @@ ags codex usage          # 查看 ChatGPT 配额与用量
 
 # ================= Antigravity =================
 ags agy add [alias]      # 保存当前 Antigravity 凭证
-ags agy ls               # 列出已保存的 Antigravity 账号
+ags agy                  # 列出已保存的 Antigravity 账号及当前账号的实时额度
+ags agy ls               # 同 ags agy，也支持 list 和 --no-usage
 ags agy <name>           # 快捷切换账号（省略 switch；支持别名、邮箱、序号，'-' 切回上一账号）
 ags agy sw <name>        # 切换账号（支持别名、邮箱、序号，'-' 切回上一账号）
 ags agy current          # 查看当前活跃账号详情
@@ -124,6 +132,8 @@ ags migrate plain --yes
 ```
 
 `ags codex login` 只创建隔离的临时 `CODEX_HOME`，由原版 `codex login` 完成浏览器 OAuth（或 `--device-auth`），成功后将认证材料经既有账号识别与加密存储流程保存，并清理临时环境。它不会读取或修改默认 `~/.codex/auth.json`，也不会切换桌面端或全局 active。再次登录同一 ChatGPT 身份时会原子替换已有快照；失败或取消不会改动已有快照。
+
+默认入口 `ags`、`ags codex`、`ags agy` 及其 `list` / `ls` 命令会在账号列表中显示实时额度：Codex 账号并发查询，Antigravity 仅查询当前登录账号。查询失败时仍会保留账号列表。上述入口可加 `--no-usage`，只读取本地账号，跳过额度查询和 `agy` 进程。使用 `help`、`-h` 或 `--help` 查看帮助。
 
 `ags codex warmup [ACCOUNT]...` 复用 `ags codex run` 的隔离认证桥接，以 `exec` 发送一次 `Hello World`，不保留持续会话，也不切换全局 active。未指定账号时仅使用已配置或注册表中保存的当前 Codex 账号；指定多个账号或使用 `--all` 时按顺序逐个执行，单个账号失败不会阻断其余账号。请求前会通过现有 Codex 额度查询检查 5h 窗口：窗口已有消耗，或正的重置倒计时已经短于完整 5h，就说明倒计时已经开始，直接跳过该账号；100% 可用且仍显示完整 5h 的全新窗口会执行预热。其余账号在请求前后分别回读额度，报告请求失败、窗口变化或窗口未变；预热不能重置已经消耗的额度。请求固定使用最低推理档；默认模型为 `gpt-6-luna`，可在 `${AGS_HOME:-~/.config/agent-switch}/config.json` 中设置 `codex_warmup_model` 覆盖。
 

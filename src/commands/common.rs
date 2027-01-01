@@ -1,4 +1,4 @@
-use crate::agent::{AgentApp, UsageReport};
+use crate::agent::{AccountListModel, AgentApp, CurrentAccountInfo, UsageReport};
 use crate::crypto::CryptoProvider;
 use crate::ui::AccountTableOptions;
 use crate::vault::Store;
@@ -32,9 +32,39 @@ pub fn execute_add(
     Ok(())
 }
 
-/// Execute listing accounts via AgentApp and rendering table.
-pub fn execute_list(agent: &dyn AgentApp, store: &Store, show_header: bool) -> Result<()> {
+pub async fn execute_list(
+    agent: &dyn AgentApp,
+    store: &Store,
+    crypto: &dyn CryptoProvider,
+    show_header: bool,
+    no_usage: bool,
+) -> Result<()> {
     let list_model = agent.list_accounts(store)?;
+    let details = if no_usage || list_model.accounts.is_empty() {
+        None
+    } else {
+        match agent.fetch_usage(store, crypto).await {
+            // Codex reports already contain the complete account list, including failed queries.
+            Ok(UsageReport::Accounts(report)) => {
+                crate::ui::progress::render_usage_report(&report, show_header);
+                return Ok(());
+            }
+            Ok(UsageReport::Text(text)) => {
+                let current = agent.current_account(store).ok();
+                Some(format_agy_usage_details(
+                    &list_model,
+                    current.as_ref(),
+                    &text,
+                ))
+            }
+            Err(error) => Some(format!(
+                "{} Failed to query {} usage: {}",
+                "✗".red().bold(),
+                agent.display_name(),
+                error
+            )),
+        }
+    };
     let items = list_model.to_table_items();
     let default_empty = format!(
         "No saved {} accounts. Use `ags {} add <name>` to add one.",
@@ -51,7 +81,64 @@ pub fn execute_list(agent: &dyn AgentApp, store: &Store, show_header: bool) -> R
     if !rendered.is_empty() {
         println!("{}", rendered);
     }
+    if let Some(details) = details {
+        println!("{}", details);
+    }
     Ok(())
+}
+
+fn find_current_account_index(
+    model: &AccountListModel,
+    current: &CurrentAccountInfo,
+) -> Option<usize> {
+    let identity = &current.identity;
+    if identity.key == "google:unknown_google_user" {
+        return None;
+    }
+    if let Some(account) = model.accounts.iter().find(|a| a.key == identity.key) {
+        return Some(account.index);
+    }
+    // Older snapshots can use an email-based key. Never guess between duplicates.
+    if !identity.email.contains('@') {
+        return None;
+    }
+    let mut matches = model
+        .accounts
+        .iter()
+        .filter(|a| a.email.eq_ignore_ascii_case(&identity.email));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.index)
+}
+
+fn format_agy_usage_details(
+    model: &AccountListModel,
+    current: Option<&CurrentAccountInfo>,
+    text: &str,
+) -> String {
+    let current_index = current.and_then(|info| find_current_account_index(model, info));
+    let mut lines = vec!["Usage (current login only)".bold().cyan().to_string()];
+
+    for account in &model.accounts {
+        if Some(account.index) == current_index {
+            lines.push(format!(
+                "  #{} {}",
+                account.index,
+                "(current login)".green()
+            ));
+            lines.extend(text.lines().map(|line| format!("    {line}")));
+        } else {
+            lines.push(format!("  #{} {}", account.index, "Not queried".dimmed()));
+        }
+    }
+
+    if current_index.is_none() {
+        lines.push(format!(
+            "  {}",
+            "Current login (not matched to a saved account)".yellow()
+        ));
+        lines.extend(text.lines().map(|line| format!("    {line}")));
+    }
+    lines.join("\n")
 }
 
 /// Execute switching active account via AgentApp.
@@ -150,6 +237,7 @@ mod tests {
     struct MockAgent {
         id: String,
         name: String,
+        usage_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl AgentApp for MockAgent {
@@ -238,6 +326,8 @@ mod tests {
             _store: &'a Store,
             _crypto: &'a dyn CryptoProvider,
         ) -> BoxFuture<'a, Result<UsageReport>> {
+            self.usage_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async {
                 Ok(UsageReport::Accounts(crate::model::AppUsageReport::new(
                     "Mock",
@@ -254,14 +344,27 @@ mod tests {
         let agent = MockAgent {
             id: "mock".to_string(),
             name: "MockAgent".to_string(),
+            usage_calls: Default::default(),
         };
 
         // Test add
         assert!(execute_add(&agent, &store, &crypto, Some("test_alias")).is_ok());
 
         // Test list
-        assert!(execute_list(&agent, &store, true).is_ok());
-        assert!(execute_list(&agent, &store, false).is_ok());
+        assert!(execute_list(&agent, &store, &crypto, true, true)
+            .await
+            .is_ok());
+        assert_eq!(
+            agent.usage_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        execute_list(&agent, &store, &crypto, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.usage_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         // Test switch
         assert!(execute_switch(&agent, &store, &crypto, "test_alias").is_ok());

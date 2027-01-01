@@ -36,10 +36,11 @@ fn cli_run_alias_and_old_sw_compatibility() {
     .unwrap();
     assert!(matches!(
         run.command,
-        agent_switch::commands::Commands::Codex {
+        Some(agent_switch::commands::Commands::Codex {
             account: None,
-            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. })
-        }
+            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. }),
+            ..
+        })
     ));
 
     let alias = agent_switch::commands::Cli::try_parse_from([
@@ -48,19 +49,21 @@ fn cli_run_alias_and_old_sw_compatibility() {
     .unwrap();
     assert!(matches!(
         alias.command,
-        agent_switch::commands::Commands::Codex {
+        Some(agent_switch::commands::Commands::Codex {
             account: None,
-            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. })
-        }
+            subcommand: Some(agent_switch::commands::CodexCommands::Run { .. }),
+            ..
+        })
     ));
 
     let old = agent_switch::commands::Cli::try_parse_from(["ags", "codex", "sw", "work"]).unwrap();
     assert!(matches!(
         old.command,
-        agent_switch::commands::Commands::Codex {
+        Some(agent_switch::commands::Commands::Codex {
             account: None,
-            subcommand: Some(agent_switch::commands::CodexCommands::Switch { .. })
-        }
+            subcommand: Some(agent_switch::commands::CodexCommands::Switch { .. }),
+            ..
+        })
     ));
 }
 
@@ -76,25 +79,27 @@ fn cli_codex_login_parses_isolated_login_options() {
     .unwrap();
     assert!(matches!(
         command.command,
-        agent_switch::commands::Commands::Codex {
+        Some(agent_switch::commands::Commands::Codex {
             account: None,
             subcommand: Some(agent_switch::commands::CodexCommands::Login {
                 name: Some(name),
                 device_auth: true,
-            })
-        } if name == "work"
+            }),
+            ..
+        }) if name == "work"
     ));
 
     let minimal = agent_switch::commands::Cli::try_parse_from(["ags", "codex", "login"]).unwrap();
     assert!(matches!(
         minimal.command,
-        agent_switch::commands::Commands::Codex {
+        Some(agent_switch::commands::Commands::Codex {
             account: None,
             subcommand: Some(agent_switch::commands::CodexCommands::Login {
                 name: None,
                 device_auth: false,
-            })
-        }
+            }),
+            ..
+        })
     ));
 }
 

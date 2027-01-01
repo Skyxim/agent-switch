@@ -122,10 +122,11 @@ fn agy_direct_query_parses_for_switch_dispatch_without_touching_keychain() {
 
     assert!(matches!(
         cli.command,
-        Commands::Agy {
+        Some(Commands::Agy {
             account: Some(account),
             subcommand: None,
-        } if account == "personal"
+            ..
+        }) if account == "personal"
     ));
     assert!(fs::read_dir(&home.antigravity_home)
         .unwrap()
