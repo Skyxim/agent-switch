@@ -111,6 +111,7 @@ fn help_documents_default_lists_and_no_usage() {
         assert!(output.status.success());
         let help = String::from_utf8_lossy(&output.stdout);
         assert!(help.contains("--no-usage"));
+        assert!(help.contains("--show-email"));
         assert!(help.contains("usage"));
     }
 }

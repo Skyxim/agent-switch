@@ -70,7 +70,15 @@ async fn handle_codex_dispatch(
             Ok(0)
         }
         CodexCommands::List(options) => {
-            execute_list(&agent, store, crypto, false, options.no_usage).await?;
+            execute_list(
+                &agent,
+                store,
+                crypto,
+                false,
+                options.no_usage,
+                options.show_email,
+            )
+            .await?;
             Ok(0)
         }
         CodexCommands::Switch { name } => {
@@ -91,8 +99,8 @@ async fn handle_codex_dispatch(
             execute_rm(&agent, store, &name)?;
             Ok(0)
         }
-        CodexCommands::Usage => {
-            execute_usage(&agent, store, crypto, false).await?;
+        CodexCommands::Usage { show_email } => {
+            execute_usage(&agent, store, crypto, false, show_email).await?;
             Ok(0)
         }
     }

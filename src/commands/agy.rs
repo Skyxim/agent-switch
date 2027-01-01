@@ -53,12 +53,22 @@ async fn handle_agy_dispatch(
     match cmd {
         AgyCommands::Add { name } => execute_add(&agent, store, crypto, name.as_deref()),
         AgyCommands::List(options) => {
-            execute_list(&agent, store, crypto, false, options.no_usage).await
+            execute_list(
+                &agent,
+                store,
+                crypto,
+                false,
+                options.no_usage,
+                options.show_email,
+            )
+            .await
         }
         AgyCommands::Switch { name } => execute_switch(&agent, store, crypto, &name),
         AgyCommands::Current => execute_current(&agent, store),
         AgyCommands::Rm { name } => execute_rm(&agent, store, &name),
-        AgyCommands::Usage => execute_usage(&agent, store, crypto, false).await,
+        AgyCommands::Usage { show_email } => {
+            execute_usage(&agent, store, crypto, false, show_email).await
+        }
     }
 }
 

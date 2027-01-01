@@ -116,6 +116,20 @@ fn codex_direct_query_reuses_account_switch_flow() {
 }
 
 #[test]
+fn codex_direct_query_still_accepts_email() {
+    let home = IsolatedHome::new();
+    write_codex_accounts(&home);
+    assert_success(
+        home.command(&["codex", "personal@example.com"]),
+        "email switch",
+    );
+    assert_eq!(
+        fs::read(home.codex_home.join("auth.json")).unwrap(),
+        b"codex-personal"
+    );
+}
+
+#[test]
 fn agy_direct_query_parses_for_switch_dispatch_without_touching_keychain() {
     let home = IsolatedHome::new();
     let cli = Cli::try_parse_from(["ags", "agy", "personal"]).unwrap();

@@ -45,15 +45,29 @@ async fn run() -> Result<i32> {
             Ok(0)
         }
         Some(Commands::List { agent, list }) => {
-            handle_list(&base_dir, &*crypto, agent.as_deref(), list.no_usage).await?;
+            handle_list(
+                &base_dir,
+                &*crypto,
+                agent.as_deref(),
+                list.no_usage,
+                list.show_email,
+            )
+            .await?;
             Ok(0)
         }
         None => {
-            handle_list(&base_dir, &*crypto, None, cli.list.no_usage).await?;
+            handle_list(
+                &base_dir,
+                &*crypto,
+                None,
+                cli.list.no_usage,
+                cli.list.show_email,
+            )
+            .await?;
             Ok(0)
         }
-        Some(Commands::Usage { agent }) => {
-            handle_usage(&base_dir, &*crypto, agent.as_deref()).await?;
+        Some(Commands::Usage { agent, show_email }) => {
+            handle_usage(&base_dir, &*crypto, agent.as_deref(), show_email).await?;
             Ok(0)
         }
         Some(Commands::Info) => {

@@ -206,6 +206,7 @@ pub struct AccountTableOptions {
     pub show_app_header: bool,
     pub show_store_status: bool,
     pub empty_message: Option<String>,
+    pub show_email: bool,
 }
 
 /// Render a list of account display items to a formatted string.
@@ -281,17 +282,25 @@ pub fn render_account_table(items: &[AccountTableItem], options: &AccountTableOp
             " ".to_string()
         };
 
-        let alias_str = item.alias.as_deref().unwrap_or("-");
+        let redact = |text: &str| {
+            if options.show_email {
+                text.to_owned()
+            } else {
+                super::redact_emails(text, items.iter().map(|item| item.email.as_str()))
+            }
+        };
+        let alias_str = redact(item.alias.as_deref().unwrap_or("-"));
+        let email = redact(&item.email);
         let plan_str = item.plan.as_deref().unwrap_or("-");
         let added_str = item.added_at.as_deref().unwrap_or("-");
 
         let (alias_styled, email_styled) = if item.is_active {
             (
                 alias_str.green().bold().to_string(),
-                item.email.green().to_string(),
+                email.green().to_string(),
             )
         } else {
-            (alias_str.to_string(), item.email.clone())
+            (alias_str.to_string(), email)
         };
 
         let mut cells = vec![
@@ -374,7 +383,7 @@ mod tests {
             AccountTableItem {
                 index: 1,
                 is_active: true,
-                alias: Some("work".to_string()),
+                alias: Some("work@example.com".to_string()),
                 email: "work@example.com".to_string(),
                 plan: Some("Pro".to_string()),
                 added_at: Some("2026-10-26".to_string()),
@@ -400,8 +409,18 @@ mod tests {
 
         let rendered = render_account_table(&items, &options);
         assert!(rendered.contains("Antigravity"));
-        assert!(rendered.contains("work@example.com"));
-        assert!(rendered.contains("other@example.com"));
+        assert!(!rendered.contains("work@example.com"));
+        assert!(!rendered.contains("other@example.com"));
+        assert!(rendered.contains("[hidden]"));
+        let shown = render_account_table(
+            &items,
+            &AccountTableOptions {
+                show_email: true,
+                ..options
+            },
+        );
+        assert!(shown.contains("work@example.com"));
+        assert!(shown.contains("other@example.com"));
         assert!(rendered.contains("Pro"));
         assert!(rendered.contains("Encrypted"));
     }

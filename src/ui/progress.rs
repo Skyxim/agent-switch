@@ -187,7 +187,11 @@ pub fn render_quota_line(indent: &str, quota: &crate::model::QuotaWindow) {
 }
 
 /// Format an entire AppUsageReport into a styled string.
-pub fn format_usage_report(report: &crate::model::AppUsageReport, show_app_header: bool) -> String {
+pub fn format_usage_report(
+    report: &crate::model::AppUsageReport,
+    show_app_header: bool,
+    show_email: bool,
+) -> String {
     let mut lines = Vec::new();
 
     if show_app_header {
@@ -278,12 +282,24 @@ pub fn format_usage_report(report: &crate::model::AppUsageReport, show_app_heade
         }
     }
 
-    lines.join("\n")
+    let result = lines.join("\n");
+    if show_email {
+        result
+    } else {
+        super::redact_emails(
+            &result,
+            report.accounts.iter().map(|account| account.email.as_str()),
+        )
+    }
 }
 
 /// Render an AppUsageReport to stdout.
-pub fn render_usage_report(report: &crate::model::AppUsageReport, show_app_header: bool) {
-    let out = format_usage_report(report, show_app_header);
+pub fn render_usage_report(
+    report: &crate::model::AppUsageReport,
+    show_app_header: bool,
+    show_email: bool,
+) {
+    let out = format_usage_report(report, show_app_header, show_email);
     if !out.is_empty() {
         println!("{}", out);
     }
@@ -345,7 +361,7 @@ mod tests {
         use crate::model::{AccountUsageReport, AppUsageReport, QuotaGroup, QuotaWindow};
 
         let mut report = AppUsageReport::new("Codex");
-        let empty_out = format_usage_report(&report, true);
+        let empty_out = format_usage_report(&report, true, false);
         assert!(empty_out.contains("Codex"));
         assert!(empty_out.contains("No saved Codex accounts"));
 
@@ -366,9 +382,11 @@ mod tests {
         acc.groups.push(group);
         report.accounts.push(acc);
 
-        let formatted = format_usage_report(&report, false);
+        let formatted = format_usage_report(&report, false, false);
         assert!(!formatted.contains("Codex\n"));
-        assert!(formatted.contains("user@example.com"));
+        assert!(!formatted.contains("user@example.com"));
+        assert!(formatted.contains("[hidden]"));
+        assert!(format_usage_report(&report, false, true).contains("user@example.com"));
         assert!(formatted.contains("work"));
         assert!(formatted.contains("5h"));
         assert!(formatted.contains("50.0% left"));
@@ -398,7 +416,7 @@ mod tests {
         acc.groups.push(group);
         report.accounts.push(acc);
 
-        let formatted = format_usage_report(&report, false);
+        let formatted = format_usage_report(&report, false, false);
         assert!(formatted.contains(&format!("(resets in 2h, {expected_local})")));
         assert!(!formatted.contains("(("));
     }
@@ -428,7 +446,7 @@ mod tests {
         acc.groups.push(group);
         report.accounts.push(acc);
 
-        let formatted = format_usage_report(&report, false);
+        let formatted = format_usage_report(&report, false, false);
         assert!(formatted.contains(&format!("(resets in 2h, {expected_local})")));
     }
 }

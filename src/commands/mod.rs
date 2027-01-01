@@ -172,6 +172,9 @@ pub struct ListOptions {
     /// List local accounts without querying quota or launching agent CLIs
     #[arg(long)]
     pub no_usage: bool,
+    /// Show complete email addresses in account lists
+    #[arg(long)]
+    pub show_email: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -184,7 +187,7 @@ pub enum Commands {
         #[command(flatten)]
         list: ListOptions,
         /// Account alias, email, 1-based index, or '-'
-        #[arg(value_name = "ACCOUNT", conflicts_with = "no_usage")]
+        #[arg(value_name = "ACCOUNT", conflicts_with_all = ["no_usage", "show_email"])]
         account: Option<String>,
 
         #[command(subcommand)]
@@ -199,7 +202,7 @@ pub enum Commands {
         #[command(flatten)]
         list: ListOptions,
         /// Account alias, email, 1-based index, or '-'
-        #[arg(value_name = "ACCOUNT", conflicts_with = "no_usage")]
+        #[arg(value_name = "ACCOUNT", conflicts_with_all = ["no_usage", "show_email"])]
         account: Option<String>,
 
         #[command(subcommand)]
@@ -219,6 +222,9 @@ pub enum Commands {
     Usage {
         /// Target agent (codex or agy; defaults to both)
         agent: Option<String>,
+        /// Show complete email addresses in account lists
+        #[arg(long)]
+        show_email: bool,
     },
 
     /// Print system status, active store engine, and account summaries
@@ -333,7 +339,11 @@ pub enum CodexCommands {
     },
 
     /// Query quota and usage from ChatGPT backend
-    Usage,
+    Usage {
+        /// Show complete email addresses in account lists
+        #[arg(long)]
+        show_email: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -385,7 +395,11 @@ pub enum AgyCommands {
     },
 
     /// Display usage for the current Antigravity account via agy
-    Usage,
+    Usage {
+        /// Show complete email addresses in account lists
+        #[arg(long)]
+        show_email: bool,
+    },
 }
 
 #[cfg(test)]

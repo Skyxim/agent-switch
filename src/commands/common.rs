@@ -38,6 +38,7 @@ pub async fn execute_list(
     crypto: &dyn CryptoProvider,
     show_header: bool,
     no_usage: bool,
+    show_email: bool,
 ) -> Result<()> {
     let list_model = agent.list_accounts(store)?;
     let details = if no_usage || list_model.accounts.is_empty() {
@@ -46,11 +47,19 @@ pub async fn execute_list(
         match agent.fetch_usage(store, crypto).await {
             // Codex reports already contain the complete account list, including failed queries.
             Ok(UsageReport::Accounts(report)) => {
-                crate::ui::progress::render_usage_report(&report, show_header);
+                crate::ui::progress::render_usage_report(&report, show_header, show_email);
                 return Ok(());
             }
             Ok(UsageReport::Text(text)) => {
                 let current = agent.current_account(store).ok();
+                let text = if show_email {
+                    text
+                } else {
+                    crate::ui::redact_emails(
+                        &text,
+                        current.iter().map(|info| info.identity.email.as_str()),
+                    )
+                };
                 Some(format_agy_usage_details(
                     &list_model,
                     current.as_ref(),
@@ -76,12 +85,24 @@ pub async fn execute_list(
         show_app_header: show_header,
         show_store_status: false,
         empty_message: Some(default_empty),
+        show_email,
     };
     let rendered = crate::ui::render_account_table(&items, &options);
     if !rendered.is_empty() {
         println!("{}", rendered);
     }
     if let Some(details) = details {
+        let details = if show_email {
+            details
+        } else {
+            crate::ui::redact_emails(
+                &details,
+                list_model
+                    .accounts
+                    .iter()
+                    .map(|account| account.email.as_str()),
+            )
+        };
         println!("{}", details);
     }
     Ok(())
@@ -208,10 +229,11 @@ pub async fn execute_usage(
     store: &Store,
     crypto: &dyn CryptoProvider,
     show_header: bool,
+    show_email: bool,
 ) -> Result<()> {
     match agent.fetch_usage(store, crypto).await? {
         UsageReport::Accounts(report) => {
-            crate::ui::progress::render_usage_report(&report, show_header);
+            crate::ui::progress::render_usage_report(&report, show_header, show_email);
         }
         UsageReport::Text(text) => {
             if show_header {
@@ -351,14 +373,14 @@ mod tests {
         assert!(execute_add(&agent, &store, &crypto, Some("test_alias")).is_ok());
 
         // Test list
-        assert!(execute_list(&agent, &store, &crypto, true, true)
+        assert!(execute_list(&agent, &store, &crypto, true, true, false)
             .await
             .is_ok());
         assert_eq!(
             agent.usage_calls.load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        execute_list(&agent, &store, &crypto, false, false)
+        execute_list(&agent, &store, &crypto, false, false, false)
             .await
             .unwrap();
         assert_eq!(
@@ -376,6 +398,8 @@ mod tests {
         assert!(execute_rm(&agent, &store, "test_alias").is_ok());
 
         // Test usage
-        assert!(execute_usage(&agent, &store, &crypto, false).await.is_ok());
+        assert!(execute_usage(&agent, &store, &crypto, false, false)
+            .await
+            .is_ok());
     }
 }

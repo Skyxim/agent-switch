@@ -10,6 +10,7 @@ pub async fn handle_usage(
     base_dir: &Path,
     crypto: &dyn CryptoProvider,
     agent_filter: Option<&str>,
+    show_email: bool,
 ) -> Result<()> {
     let agents = match agent_filter {
         Some(target) => match get_agent(target) {
@@ -23,7 +24,7 @@ pub async fn handle_usage(
             println!();
         }
         let store = agent.default_store(base_dir);
-        if let Err(e) = execute_usage(&*agent, &store, crypto, true).await {
+        if let Err(e) = execute_usage(&*agent, &store, crypto, true, show_email).await {
             eprintln!(
                 "{}: {}",
                 format!("{} usage error", agent.display_name()).red(),
@@ -45,7 +46,7 @@ mod tests {
     async fn test_handle_usage_single_agent() {
         let dir = tempdir().unwrap();
         let crypto = PlaintextCryptoProvider;
-        let res_codex = handle_usage(dir.path(), &crypto, Some("codex")).await;
+        let res_codex = handle_usage(dir.path(), &crypto, Some("codex"), false).await;
         assert!(res_codex.is_ok());
     }
 
@@ -53,7 +54,7 @@ mod tests {
     async fn test_handle_usage_unknown_agent() {
         let dir = tempdir().unwrap();
         let crypto = PlaintextCryptoProvider;
-        let res = handle_usage(dir.path(), &crypto, Some("unknown_agent")).await;
+        let res = handle_usage(dir.path(), &crypto, Some("unknown_agent"), false).await;
         assert!(res.is_err());
     }
 }

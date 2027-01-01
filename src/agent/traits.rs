@@ -134,6 +134,7 @@ impl AccountListModel {
             show_app_header,
             show_store_status: false,
             empty_message: Some(default_empty),
+            show_email: false,
         };
         crate::ui::render_account_table(&self.to_table_items(), &options)
     }

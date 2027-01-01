@@ -4,7 +4,7 @@ use crate::model::{AppUsageReport, QuotaWindow};
 /// If `show_app_header` is true, prints the `AppName` header at the top (used for global `ags usage`).
 /// If `show_app_header` is false, omits the top `AppName` header (used for `ags codex usage` / `ags agy usage`).
 pub fn render_usage_report(report: &AppUsageReport, show_app_header: bool) {
-    crate::ui::progress::render_usage_report(report, show_app_header);
+    crate::ui::progress::render_usage_report(report, show_app_header, false);
 }
 
 /// Render a single quota window line with progress bar, remaining percentage, and reset description.

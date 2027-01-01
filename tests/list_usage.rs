@@ -48,7 +48,7 @@ impl Fixture {
             store.save_registry(&registry).unwrap();
         }
         let agy = root.path().join("agy");
-        fs::write(&agy, "#!/bin/sh\n[ \"$1\" = '-p' ] && [ \"$2\" = '/usage' ] && [ \"$#\" = 2 ] || exit 2\nprintf called >> \"$CALL_LOG\"\n[ ! -f \"$FAIL_FILE\" ] || exit 3\nprintf 'Synthetic Gemini quota 0%%\\n'\n").unwrap();
+        fs::write(&agy, "#!/bin/sh\n[ \"$1\" = '-p' ] && [ \"$2\" = '/usage' ] && [ \"$#\" = 2 ] || exit 2\nprintf called >> \"$CALL_LOG\"\n[ ! -f \"$FAIL_FILE\" ] || exit 3\nprintf 'Synthetic Gemini quota 0%% for agy@example.com\\n'\n").unwrap();
         fs::set_permissions(agy, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root }
     }
@@ -104,7 +104,8 @@ fn default_and_explicit_lists_include_live_agy_usage() {
     .enumerate()
     {
         let out = f.run(args);
-        assert!(out.contains("agy@example.com"), "{args:?}: {out}");
+        assert!(!out.contains("agy@example.com"), "{args:?}: {out}");
+        assert!(out.contains("[hidden]"), "{args:?}: {out}");
         assert!(out.contains("#1 (current login)"), "{args:?}: {out}");
         assert!(out.contains("#2 Not queried"), "{args:?}: {out}");
         assert!(out.contains("Synthetic Gemini quota 0%"), "{args:?}: {out}");
@@ -126,8 +127,8 @@ fn agy_failure_keeps_the_account_list() {
     let f = Fixture::new();
     fs::write(f.root.path().join("fail"), b"").unwrap();
     let out = f.run(&["agy"]);
-    assert!(out.contains("agy@example.com"), "{out}");
-    assert!(out.contains("other@example.com"), "{out}");
+    assert!(!out.contains("agy@example.com"), "{out}");
+    assert!(!out.contains("other@example.com"), "{out}");
     assert!(out.contains("Failed to query Antigravity usage"), "{out}");
     assert_eq!(f.calls(), 1);
 }
@@ -149,7 +150,8 @@ fn no_usage_skips_queries_for_all_list_entry_points() {
         &["list", "agy", "--no-usage"],
     ] {
         let out = f.run(args);
-        assert!(out.contains("@example.com"), "{args:?}: {out}");
+        assert!(out.contains("[hidden]"), "{args:?}: {out}");
+        assert!(!out.contains("@example.com"), "{args:?}: {out}");
         assert!(!out.contains("Synthetic Gemini quota"), "{args:?}: {out}");
         assert!(!out.contains("Failed to query quota"), "{args:?}: {out}");
         assert_eq!(f.calls(), 0, "{args:?}");
@@ -166,12 +168,56 @@ fn codex_lists_report_usage_errors_without_losing_accounts() {
         &["list", "codex"],
     ] {
         let out = f.run(args);
-        assert_eq!(out.matches("codex@example.com").count(), 1);
+        assert!(!out.contains("codex@example.com"));
         assert!(
-            out.contains("#1 codex-test codex@example.com Test plan [*active]"),
+            out.contains("#1 codex-test [hidden] Test plan [*active]"),
             "{args:?}: {out}"
         );
         assert!(out.contains("Failed to query quota"), "{args:?}: {out}");
         assert_eq!(f.calls(), 0);
+    }
+}
+
+#[test]
+fn show_email_works_for_all_lists_with_and_without_usage() {
+    let f = Fixture::new();
+    for base in [
+        &[][..],
+        &["list"],
+        &["ls"],
+        &["codex"],
+        &["codex", "list"],
+        &["codex", "ls"],
+        &["agy"],
+        &["agy", "list"],
+        &["agy", "ls"],
+        &["list", "codex"],
+        &["ls", "codex"],
+        &["list", "agy"],
+        &["ls", "agy"],
+    ] {
+        for no_usage in [false, true] {
+            let mut args = base.to_vec();
+            args.push("--show-email");
+            if no_usage {
+                args.push("--no-usage");
+            }
+            let out = f.run(&args);
+            assert!(out.contains("@example.com"), "{args:?}: {out}");
+            assert!(!out.contains("[hidden]"), "{args:?}: {out}");
+        }
+    }
+}
+
+#[test]
+fn usage_lists_hide_email_unless_explicitly_requested() {
+    let f = Fixture::new();
+    for base in [&["usage", "codex"][..], &["codex", "usage"]] {
+        let hidden = f.run(base);
+        assert!(!hidden.contains("codex@example.com"), "{base:?}: {hidden}");
+        assert!(hidden.contains("[hidden]"), "{base:?}: {hidden}");
+        let mut args = base.to_vec();
+        args.push("--show-email");
+        assert!(f.run(&args).contains("codex@example.com"));
     }
 }
