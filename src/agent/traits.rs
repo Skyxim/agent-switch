@@ -243,7 +243,8 @@ mod tests {
         assert_eq!(model.len(), 1);
         let rendered = model.render_table(true);
         assert!(rendered.contains("Codex"));
-        assert!(rendered.contains("primary@example.com"));
+        assert!(!rendered.contains("primary@example.com"));
+        assert!(rendered.contains("[hidden]"));
     }
 
     #[test]
