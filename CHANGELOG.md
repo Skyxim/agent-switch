@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.6] - 2027-01-01
+
+### Changed
+
+- 账号列表和 Codex 用量列表默认隐藏邮箱，使用 `--show-email` 可查看完整邮箱。
+- 统一 Antigravity 与 Codex 的账号列表标题样式；当前登录账号展示实际额度文本，其余账号标为 Not queried，不推测百分比。
+
+### Fixed
+
+- 更新邮箱脱敏的回归测试断言。
+
 ## [1.1.5] - 2027-01-01
 
 ### Changed
