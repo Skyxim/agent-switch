@@ -52,19 +52,30 @@ pub async fn execute_list(
             }
             Ok(UsageReport::Text(text)) => {
                 let current = agent.current_account(store).ok();
-                let text = if show_email {
-                    text
-                } else {
-                    crate::ui::redact_emails(
-                        &text,
-                        current.iter().map(|info| info.identity.email.as_str()),
+                println!(
+                    "{}",
+                    format_agy_usage_details(
+                        &list_model,
+                        current.as_ref(),
+                        Ok(&text),
+                        show_header,
+                        show_email,
                     )
-                };
-                Some(format_agy_usage_details(
-                    &list_model,
-                    current.as_ref(),
-                    &text,
-                ))
+                );
+                return Ok(());
+            }
+            Err(error) if agent.id() == "agy" => {
+                println!(
+                    "{}",
+                    format_agy_usage_details(
+                        &list_model,
+                        None,
+                        Err(&error.to_string()),
+                        show_header,
+                        show_email,
+                    )
+                );
+                return Ok(());
             }
             Err(error) => Some(format!(
                 "{} Failed to query {} usage: {}",
@@ -134,32 +145,64 @@ fn find_current_account_index(
 fn format_agy_usage_details(
     model: &AccountListModel,
     current: Option<&CurrentAccountInfo>,
-    text: &str,
+    usage: std::result::Result<&str, &str>,
+    show_header: bool,
+    show_email: bool,
 ) -> String {
     let current_index = current.and_then(|info| find_current_account_index(model, info));
-    let mut lines = vec!["Usage (current login only)".bold().cyan().to_string()];
+    let mut lines = Vec::new();
+    if show_header {
+        lines.push(model.app_display_name.bold().cyan().to_string());
+    }
 
-    for account in &model.accounts {
-        if Some(account.index) == current_index {
-            lines.push(format!(
-                "  #{} {}",
-                account.index,
-                "(current login)".green()
-            ));
-            lines.extend(text.lines().map(|line| format!("    {line}")));
-        } else {
-            lines.push(format!("  #{} {}", account.index, "Not queried".dimmed()));
+    for (i, account) in model.accounts.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::new());
+        }
+        lines.push(crate::ui::progress::format_account_heading(
+            account.index,
+            account.alias.as_deref(),
+            &account.email,
+            account.plan.as_deref(),
+            account.is_active,
+        ));
+        match usage {
+            Ok(text) if Some(account.index) == current_index => {
+                lines.push(format!("  {}", "(current login)".green()));
+                lines.extend(text.lines().map(|line| format!("  {line}")));
+            }
+            _ => lines.push(format!("  {}", "Not queried".dimmed())),
         }
     }
 
-    if current_index.is_none() {
-        lines.push(format!(
-            "  {}",
-            "Current login (not matched to a saved account)".yellow()
-        ));
-        lines.extend(text.lines().map(|line| format!("    {line}")));
+    match usage {
+        Ok(text) if current_index.is_none() => {
+            lines.push(format!(
+                "\n{}",
+                "Current login (not matched to a saved account)".yellow()
+            ));
+            lines.extend(text.lines().map(|line| format!("  {line}")));
+        }
+        Err(error) => lines.push(format!(
+            "\n{} Failed to query Antigravity usage: {}",
+            "✗".red().bold(),
+            error
+        )),
+        _ => {}
     }
-    lines.join("\n")
+    let output = lines.join("\n");
+    if show_email {
+        output
+    } else {
+        crate::ui::redact_emails(
+            &output,
+            model
+                .accounts
+                .iter()
+                .map(|account| account.email.as_str())
+                .chain(current.iter().map(|info| info.identity.email.as_str())),
+        )
+    }
 }
 
 /// Execute switching active account via AgentApp.

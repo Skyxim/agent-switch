@@ -135,6 +135,8 @@ ags migrate plain --yes
 
 默认入口 `ags`、`ags codex`、`ags agy` 及其 `list` / `ls` 命令会在账号列表中显示实时额度：Codex 账号并发查询，Antigravity 仅查询当前登录账号。查询失败时仍会保留账号列表。账号列表和 Codex 额度列表默认隐藏邮箱；加 `--show-email` 可显示完整邮箱。上述列表入口可加 `--no-usage`，只读取本地账号，跳过额度查询和 `agy` 进程，且可与 `--show-email` 同时使用。使用 `help`、`-h` 或 `--help` 查看帮助。
 
+Antigravity 账号使用与 Codex 相同的列表标题样式；当前登录账号显示 `agy` 返回的额度文本，其他账号显示 `Not queried`。该文本没有可靠的结构化配额格式，因此不会推测百分比含义。
+
 `ags codex warmup [ACCOUNT]...` 复用 `ags codex run` 的隔离认证桥接，以 `exec` 发送一次 `Hello World`，不保留持续会话，也不切换全局 active。未指定账号时仅使用已配置或注册表中保存的当前 Codex 账号；指定多个账号或使用 `--all` 时按顺序逐个执行，单个账号失败不会阻断其余账号。请求前会通过现有 Codex 额度查询检查 5h 窗口：窗口已有消耗，或正的重置倒计时已经短于完整 5h，就说明倒计时已经开始，直接跳过该账号；100% 可用且仍显示完整 5h 的全新窗口会执行预热。其余账号在请求前后分别回读额度，报告请求失败、窗口变化或窗口未变；预热不能重置已经消耗的额度。请求固定使用最低推理档；默认模型为 `gpt-6-luna`，可在 `${AGS_HOME:-~/.config/agent-switch}/config.json` 中设置 `codex_warmup_model` 覆盖。
 
 Antigravity 用量查询需要将官方 `agy` 加入 `PATH` 并先在 CLI 中登录。`ags agy usage`、`ags usage agy` 和 `ags usage` 都通过 `agy -p /usage` 获取当前登录账号的报告；这些独立用量命令原样转发 `agy` 的文本，不保证隐藏其中的邮箱。 [Antigravity CLI 无交互模式](https://antigravity.google/docs/cli/headless/)

@@ -186,6 +186,32 @@ pub fn render_quota_line(indent: &str, quota: &crate::model::QuotaWindow) {
     println!("{}", line);
 }
 
+pub(crate) fn format_account_heading(
+    index: usize,
+    alias: Option<&str>,
+    email: &str,
+    tier: Option<&str>,
+    is_active: bool,
+) -> String {
+    let tier = match tier {
+        Some(tier) if !tier.is_empty() => format!(" {}", tier.yellow().bold()),
+        _ => String::new(),
+    };
+    let active = if is_active {
+        format!(" {}", "[*active]".green().bold())
+    } else {
+        String::new()
+    };
+    format!(
+        "#{} {} {}{}{}",
+        index,
+        alias.unwrap_or("-").bold(),
+        email.cyan(),
+        tier,
+        active
+    )
+}
+
 /// Format an entire AppUsageReport into a styled string.
 pub fn format_usage_report(
     report: &crate::model::AppUsageReport,
@@ -220,24 +246,12 @@ pub fn format_usage_report(
             lines.push(String::new());
         }
 
-        let alias_str = acc.alias.as_deref().unwrap_or("-");
-        let tier_str = match &acc.tier {
-            Some(t) if !t.is_empty() => format!(" {}", t.yellow().bold()),
-            _ => String::new(),
-        };
-        let active_str = if acc.is_active {
-            format!(" {}", "[*active]".green().bold())
-        } else {
-            String::new()
-        };
-
-        lines.push(format!(
-            "#{} {} {}{}{}",
+        lines.push(format_account_heading(
             acc.index,
-            alias_str.bold(),
-            acc.email.cyan(),
-            tier_str,
-            active_str
+            acc.alias.as_deref(),
+            &acc.email,
+            acc.tier.as_deref(),
+            acc.is_active,
         ));
 
         if let Some(ref err) = acc.error {

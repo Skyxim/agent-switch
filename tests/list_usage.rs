@@ -106,8 +106,22 @@ fn default_and_explicit_lists_include_live_agy_usage() {
         let out = f.run(args);
         assert!(!out.contains("agy@example.com"), "{args:?}: {out}");
         assert!(out.contains("[hidden]"), "{args:?}: {out}");
-        assert!(out.contains("#1 (current login)"), "{args:?}: {out}");
-        assert!(out.contains("#2 Not queried"), "{args:?}: {out}");
+        assert!(
+            out.contains("#1 agy-test [hidden] Test plan"),
+            "{args:?}: {out}"
+        );
+        assert!(
+            out.contains("#2 other [hidden] [*active]"),
+            "{args:?}: {out}"
+        );
+        let first = out.find("#1 agy-test").unwrap();
+        let current = out.find("(current login)").unwrap();
+        let second = out.find("#2 other").unwrap();
+        let placeholder = out.find("Not queried").unwrap();
+        assert!(
+            first < current && current < second && second < placeholder,
+            "{args:?}: {out}"
+        );
         assert!(out.contains("Synthetic Gemini quota 0%"), "{args:?}: {out}");
         assert_eq!(f.calls(), index + 1, "{args:?}");
     }
@@ -129,6 +143,9 @@ fn agy_failure_keeps_the_account_list() {
     let out = f.run(&["agy"]);
     assert!(!out.contains("agy@example.com"), "{out}");
     assert!(!out.contains("other@example.com"), "{out}");
+    assert!(out.contains("#1 agy-test [hidden] Test plan"), "{out}");
+    assert!(out.contains("#2 other [hidden] [*active]"), "{out}");
+    assert_eq!(out.matches("Not queried").count(), 2);
     assert!(out.contains("Failed to query Antigravity usage"), "{out}");
     assert_eq!(f.calls(), 1);
 }
