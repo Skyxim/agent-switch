@@ -1,6 +1,14 @@
 use base64::prelude::*;
-use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_optional_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_i64()))
+}
 
 // ---------------------------------------------------------------------------
 // Codex DTOs
@@ -91,8 +99,11 @@ pub struct CodexQuotaWindowDto {
     pub limit_window_seconds: Option<i64>,
     #[serde(default)]
     pub window_seconds: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
     pub reset_after_seconds: Option<i64>,
+    /// Absolute reset time as Unix epoch seconds, when provided by the API.
+    #[serde(default, deserialize_with = "deserialize_optional_i64")]
+    pub reset_at: Option<i64>,
 }
 
 impl CodexQuotaWindowDto {
@@ -100,6 +111,7 @@ impl CodexQuotaWindowDto {
     pub fn is_valid(&self) -> bool {
         self.used_percent.is_some()
             || self.reset_after_seconds.is_some()
+            || self.reset_at.is_some()
             || self.limit_window_seconds.is_some()
             || self.window_seconds.is_some()
     }
@@ -111,6 +123,14 @@ impl CodexQuotaWindowDto {
 
     /// Convert into domain `QuotaWindow`.
     pub fn to_quota_window(&self) -> Option<crate::model::QuotaWindow> {
+        self.to_quota_window_at(Utc::now())
+    }
+
+    /// Convert into domain `QuotaWindow` using the response anchor for relative resets.
+    pub fn to_quota_window_at(
+        &self,
+        observed_at: DateTime<Utc>,
+    ) -> Option<crate::model::QuotaWindow> {
         let used_pct = self.used_percent.unwrap_or(0.0).clamp(0.0, 100.0);
         let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
 
@@ -132,17 +152,55 @@ impl CodexQuotaWindowDto {
             _ => ("window".to_string(), "Window".to_string()),
         };
 
-        let reset_after_s = self.reset_after_seconds;
-        let resets_in_text = reset_after_s.map(crate::model::format_resets_in_seconds);
-        let reset_time =
-            reset_after_s.map(|s| (Utc::now() + chrono::Duration::seconds(s)).to_rfc3339());
+        let absolute_reset = self
+            .reset_at
+            .and_then(crate::model::QuotaResetTime::from_unix_seconds);
+        let relative_reset = self
+            .reset_after_seconds
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| {
+                crate::model::QuotaResetTime::from_relative_seconds(
+                    observed_at,
+                    secs,
+                    crate::model::ResetTimePrecision::Minutes,
+                )
+            });
+        // Keep the existing relative countdown untouched, as long as its
+        // duration can be represented safely.
+        let relative_text = self.reset_after_seconds.and_then(|secs| {
+            if secs <= 0 {
+                Some("resets soon".to_string())
+            } else {
+                relative_reset
+                    .as_ref()
+                    .map(|_| crate::model::format_resets_in_seconds(secs))
+            }
+        });
 
-        Some(crate::model::QuotaWindow::new(
+        // Prefer the API's absolute timestamp for the local reset time. Only
+        // derive an instant from the relative duration when no valid absolute
+        // timestamp is available, and never expose an already-expired instant.
+        let (reset, absolute_expired) = match absolute_reset {
+            Some(reset) if reset.at > observed_at => (Some(reset), false),
+            Some(_) => (None, true),
+            None => (relative_reset, false),
+        };
+        // If an expired absolute timestamp is the only time information, report
+        // it as soon instead of displaying a past date/time.
+        let resets_in_text = relative_text.or_else(|| {
+            if absolute_expired && reset.is_none() {
+                Some("resets soon".to_string())
+            } else {
+                None
+            }
+        });
+
+        Some(crate::model::QuotaWindow::with_reset(
             window_type,
             display_label,
             rem_pct,
             used_pct,
-            reset_time,
+            reset,
             resets_in_text,
         ))
     }
@@ -151,18 +209,26 @@ impl CodexQuotaWindowDto {
 impl CodexUsageResponse {
     /// Parse and sort quota windows from the response.
     pub fn parse_quota_windows(&self) -> Vec<crate::model::QuotaWindow> {
+        self.parse_quota_windows_at(Utc::now())
+    }
+
+    /// Parse and sort quota windows using a single response-time anchor.
+    pub fn parse_quota_windows_at(
+        &self,
+        observed_at: DateTime<Utc>,
+    ) -> Vec<crate::model::QuotaWindow> {
         let mut quotas = Vec::new();
         if let Some(rate_limit) = &self.rate_limit {
             if let Some(primary) = &rate_limit.primary_window {
                 if primary.is_valid() {
-                    if let Some(qw) = primary.to_quota_window() {
+                    if let Some(qw) = primary.to_quota_window_at(observed_at) {
                         quotas.push(qw);
                     }
                 }
             }
             if let Some(secondary) = &rate_limit.secondary_window {
                 if secondary.is_valid() {
-                    if let Some(qw) = secondary.to_quota_window() {
+                    if let Some(qw) = secondary.to_quota_window_at(observed_at) {
                         quotas.push(qw);
                     }
                 }
@@ -205,6 +271,20 @@ pub struct GeminiOAuthCredentialsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, TimeZone};
+
+    fn utc_time(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
+            .single()
+            .expect("valid test timestamp")
+    }
 
     #[test]
     fn test_codex_jwt_claims_parsing() {
@@ -240,13 +320,206 @@ mod tests {
         let resp: CodexUsageResponse = serde_json::from_str(json_data).unwrap();
         assert_eq!(resp.plan_type.as_deref(), Some("plus"));
 
-        let windows = resp.parse_quota_windows();
+        let anchor = utc_time(2026, 1, 2, 3, 0, 0);
+        let windows = resp.parse_quota_windows_at(anchor);
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].window_type, "5h");
         assert_eq!(windows[0].display_label, "5h");
         assert_eq!(windows[0].used_percent, 25.5);
         assert_eq!(windows[0].remaining_percent, 74.5);
+        assert_eq!(windows[0].resets_in_text.as_deref(), Some("resets in 1h"));
+        assert_eq!(
+            windows[0].reset_at.as_ref().map(|reset| reset.at),
+            Some(utc_time(2026, 1, 2, 4, 0, 0))
+        );
+        assert_eq!(
+            windows[0].reset_at.as_ref().map(|reset| reset.precision),
+            Some(crate::model::ResetTimePrecision::Minutes)
+        );
         assert_eq!(windows[1].window_type, "weekly");
         assert_eq!(windows[1].display_label, "Weekly");
+    }
+
+    #[test]
+    fn test_codex_absolute_reset_at_wins_without_rewriting_relative_countdown() {
+        let anchor = utc_time(2026, 1, 2, 3, 0, 0);
+        let absolute = utc_time(2026, 1, 2, 5, 15, 42);
+        let dto = CodexQuotaWindowDto {
+            used_percent: Some(25.0),
+            limit_window_seconds: Some(18_000),
+            window_seconds: None,
+            reset_after_seconds: Some(60),
+            reset_at: Some(absolute.timestamp()),
+        };
+
+        let window = dto.to_quota_window_at(anchor).expect("quota window");
+        assert_eq!(window.resets_in_text.as_deref(), Some("resets in 1m"));
+        let reset = window.reset_at.as_ref().expect("structured reset time");
+        assert_eq!(reset.at, absolute);
+        assert_eq!(reset.precision, crate::model::ResetTimePrecision::Seconds);
+
+        let plus_eight = FixedOffset::east_opt(8 * 3600).expect("valid offset");
+        assert_eq!(
+            window
+                .reset_display_text_in_timezone(&plus_eight)
+                .as_deref(),
+            Some("resets in 1m, 2026-01-02 13:15:42")
+        );
+    }
+
+    #[test]
+    fn test_codex_invalid_absolute_reset_falls_back_to_relative() {
+        let anchor = utc_time(2026, 1, 2, 3, 0, 0);
+        let json_data = r#"{
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 20.0,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600,
+                    "reset_at": "not-a-timestamp"
+                }
+            }
+        }"#;
+
+        let resp: CodexUsageResponse = serde_json::from_str(json_data).unwrap();
+        let window = resp.parse_quota_windows_at(anchor).remove(0);
+        assert_eq!(window.resets_in_text.as_deref(), Some("resets in 1h"));
+        let reset = window.reset_at.as_ref().expect("relative reset time");
+        assert_eq!(reset.at, utc_time(2026, 1, 2, 4, 0, 0));
+        assert_eq!(reset.precision, crate::model::ResetTimePrecision::Minutes);
+
+        let float_json = r#"{
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 20.0,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600,
+                    "reset_at": 1767320000.5
+                }
+            }
+        }"#;
+        let float_resp: CodexUsageResponse = serde_json::from_str(float_json).unwrap();
+        assert_eq!(
+            float_resp
+                .rate_limit
+                .as_ref()
+                .and_then(|limit| limit.primary_window.as_ref())
+                .and_then(|window| window.reset_at),
+            None
+        );
+
+        let overflow = CodexQuotaWindowDto {
+            used_percent: Some(20.0),
+            limit_window_seconds: Some(18_000),
+            window_seconds: None,
+            reset_after_seconds: Some(3600),
+            reset_at: Some(i64::MAX),
+        };
+        let overflow_window = overflow.to_quota_window_at(anchor).expect("quota window");
+        assert_eq!(
+            overflow_window
+                .reset_at
+                .as_ref()
+                .map(|reset| reset.precision),
+            Some(crate::model::ResetTimePrecision::Minutes)
+        );
+    }
+
+    #[test]
+    fn test_codex_expired_absolute_reset_is_not_reported_as_future() {
+        let anchor = utc_time(2026, 1, 2, 3, 0, 0);
+        let expired = utc_time(2026, 1, 2, 2, 59, 55);
+        let dto = CodexQuotaWindowDto {
+            used_percent: Some(20.0),
+            limit_window_seconds: Some(18_000),
+            window_seconds: None,
+            reset_after_seconds: Some(3600),
+            reset_at: Some(expired.timestamp()),
+        };
+
+        let window = dto.to_quota_window_at(anchor).expect("quota window");
+        assert_eq!(window.resets_in_text.as_deref(), Some("resets in 1h"));
+        assert_eq!(window.reset_at, None);
+        assert_eq!(
+            window.reset_display_text_in_timezone(&FixedOffset::east_opt(0).unwrap()),
+            Some("resets in 1h".to_string())
+        );
+
+        let at_boundary = CodexQuotaWindowDto {
+            reset_at: Some(anchor.timestamp()),
+            ..dto
+        };
+        let boundary_window = at_boundary
+            .to_quota_window_at(anchor)
+            .expect("quota window");
+        assert_eq!(
+            boundary_window.resets_in_text.as_deref(),
+            Some("resets in 1h")
+        );
+        assert_eq!(boundary_window.reset_at, None);
+
+        let expired_without_relative = CodexQuotaWindowDto {
+            reset_after_seconds: None,
+            ..at_boundary
+        };
+        let expired_only = expired_without_relative
+            .to_quota_window_at(anchor)
+            .expect("quota window");
+        assert_eq!(expired_only.resets_in_text.as_deref(), Some("resets soon"));
+        assert_eq!(expired_only.reset_at, None);
+    }
+
+    #[test]
+    fn test_codex_missing_and_invalid_reset_times_do_not_fabricate_time() {
+        let anchor = utc_time(2026, 1, 2, 3, 0, 0);
+        let empty = CodexQuotaWindowDto {
+            used_percent: Some(20.0),
+            limit_window_seconds: Some(18_000),
+            window_seconds: None,
+            reset_after_seconds: None,
+            reset_at: None,
+        };
+        let empty_window = empty.to_quota_window_at(anchor).expect("quota window");
+        assert_eq!(empty_window.resets_in_text, None);
+        assert_eq!(empty_window.reset_at, None);
+
+        for seconds in [0, -10] {
+            let dto = CodexQuotaWindowDto {
+                used_percent: Some(20.0),
+                limit_window_seconds: Some(18_000),
+                window_seconds: None,
+                reset_after_seconds: Some(seconds),
+                reset_at: None,
+            };
+            let window = dto.to_quota_window_at(anchor).expect("quota window");
+            assert_eq!(window.resets_in_text.as_deref(), Some("resets soon"));
+            assert_eq!(window.reset_at, None);
+        }
+
+        let overflow = CodexQuotaWindowDto {
+            used_percent: Some(20.0),
+            limit_window_seconds: Some(18_000),
+            window_seconds: None,
+            reset_after_seconds: Some(i64::MAX),
+            reset_at: Some(i64::MAX),
+        };
+        let overflow_window = overflow.to_quota_window_at(anchor).expect("quota window");
+        assert_eq!(overflow_window.resets_in_text, None);
+        assert_eq!(overflow_window.reset_at, None);
+
+        let invalid_relative_json = r#"{
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 20.0,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": "oops"
+                }
+            }
+        }"#;
+        let resp: CodexUsageResponse =
+            serde_json::from_str(invalid_relative_json).expect("tolerant time deserialization");
+        let window = resp.parse_quota_windows_at(anchor).remove(0);
+        assert_eq!(window.resets_in_text, None);
+        assert_eq!(window.reset_at, None);
     }
 }

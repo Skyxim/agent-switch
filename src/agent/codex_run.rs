@@ -2086,6 +2086,7 @@ mod tests {
                     limit_window_seconds: Some(18_000),
                     window_seconds: None,
                     reset_after_seconds,
+                    reset_at: None,
                 }),
                 secondary_window: None,
             }),

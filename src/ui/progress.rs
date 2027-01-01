@@ -176,11 +176,12 @@ pub fn format_quota_line(
 
 /// Render a quota line to stdout using `ProgressBar::default()`.
 pub fn render_quota_line(indent: &str, quota: &crate::model::QuotaWindow) {
+    let reset_text = quota.reset_display_text();
     let line = format_quota_line(
         indent,
         &quota.display_label,
         quota.remaining_percent,
-        quota.resets_in_text.as_deref(),
+        reset_text.as_deref(),
     );
     println!("{}", line);
 }
@@ -266,11 +267,12 @@ pub fn format_usage_report(report: &crate::model::AppUsageReport, show_app_heade
             };
 
             for quota in &group.quotas {
+                let reset_text = quota.reset_display_text();
                 lines.push(format_quota_line(
                     quota_indent,
                     &quota.display_label,
                     quota.remaining_percent,
-                    quota.resets_in_text.as_deref(),
+                    reset_text.as_deref(),
                 ));
             }
         }
@@ -370,5 +372,63 @@ mod tests {
         assert!(formatted.contains("work"));
         assert!(formatted.contains("5h"));
         assert!(formatted.contains("50.0% left"));
+    }
+
+    #[test]
+    fn test_format_usage_report_appends_local_reset_time_once() {
+        use crate::model::{
+            AccountUsageReport, AppUsageReport, QuotaGroup, QuotaResetTime, QuotaWindow,
+        };
+
+        let reset = QuotaResetTime::from_rfc3339("2026-01-02T03:15:42+08:00")
+            .expect("valid RFC3339 reset time");
+        let expected_local = reset.format_local();
+        assert_eq!(expected_local.matches(':').count(), 2);
+        let mut report = AppUsageReport::new("Codex");
+        let mut acc = AccountUsageReport::new(1, "user@example.com");
+        let mut group = QuotaGroup::new(None::<String>);
+        group.quotas.push(QuotaWindow::with_reset(
+            "5h",
+            "5h",
+            50.0,
+            50.0,
+            Some(reset),
+            Some("resets in 2h".to_string()),
+        ));
+        acc.groups.push(group);
+        report.accounts.push(acc);
+
+        let formatted = format_usage_report(&report, false);
+        assert!(formatted.contains(&format!("(resets in 2h, {expected_local})")));
+        assert!(!formatted.contains("(("));
+    }
+
+    #[test]
+    fn test_format_usage_report_keeps_minute_precision_without_inventing_seconds() {
+        use crate::model::{
+            AccountUsageReport, AppUsageReport, QuotaGroup, QuotaResetTime, QuotaWindow,
+        };
+
+        let reset = QuotaResetTime::from_rfc3339("2026-01-02T03:15+08:00")
+            .expect("valid minute-precision reset time");
+        let expected_local = reset.format_local();
+        assert_eq!(expected_local.len(), 16);
+        assert_eq!(expected_local.matches(':').count(), 1);
+        let mut report = AppUsageReport::new("Codex");
+        let mut acc = AccountUsageReport::new(1, "user@example.com");
+        let mut group = QuotaGroup::new(None::<String>);
+        group.quotas.push(QuotaWindow::with_reset(
+            "5h",
+            "5h",
+            50.0,
+            50.0,
+            Some(reset),
+            Some("resets in 2h".to_string()),
+        ));
+        acc.groups.push(group);
+        report.accounts.push(acc);
+
+        let formatted = format_usage_report(&report, false);
+        assert!(formatted.contains(&format!("(resets in 2h, {expected_local})")));
     }
 }
