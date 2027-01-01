@@ -95,6 +95,8 @@ pub struct CodexQuotaWindowDto {
     pub reset_after_seconds: Option<i64>,
 }
 
+pub(super) const FIVE_HOUR_SECONDS: i64 = 18_000;
+
 impl CodexQuotaWindowDto {
     /// Whether this window has valid rate limit or usage information.
     pub fn is_valid(&self) -> bool {
@@ -116,7 +118,7 @@ impl CodexQuotaWindowDto {
 
         let secs_opt = self.effective_window_seconds();
         let (window_type, display_label) = match secs_opt {
-            Some(18000) => ("5h".to_string(), "5h".to_string()),
+            Some(FIVE_HOUR_SECONDS) => ("5h".to_string(), "5h".to_string()),
             Some(604800) => ("weekly".to_string(), "Weekly".to_string()),
             Some(86400) => ("daily".to_string(), "Daily".to_string()),
             Some(2592000) => ("monthly".to_string(), "Monthly".to_string()),
@@ -137,37 +139,35 @@ impl CodexQuotaWindowDto {
         let reset_time =
             reset_after_s.map(|s| (Utc::now() + chrono::Duration::seconds(s)).to_rfc3339());
 
-        Some(crate::model::QuotaWindow::new(
+        let mut window = crate::model::QuotaWindow::new(
             window_type,
             display_label,
             rem_pct,
             used_pct,
             reset_time,
             resets_in_text,
-        ))
+        );
+        window.reset_after_seconds = reset_after_s;
+        Some(window)
     }
 }
 
 impl CodexUsageResponse {
+    /// Iterate over the same valid windows used for quota display.
+    fn valid_windows(&self) -> impl Iterator<Item = &CodexQuotaWindowDto> {
+        self.rate_limit
+            .iter()
+            .flat_map(|rate| [rate.primary_window.as_ref(), rate.secondary_window.as_ref()])
+            .flatten()
+            .filter(|window| window.is_valid())
+    }
+
     /// Parse and sort quota windows from the response.
     pub fn parse_quota_windows(&self) -> Vec<crate::model::QuotaWindow> {
-        let mut quotas = Vec::new();
-        if let Some(rate_limit) = &self.rate_limit {
-            if let Some(primary) = &rate_limit.primary_window {
-                if primary.is_valid() {
-                    if let Some(qw) = primary.to_quota_window() {
-                        quotas.push(qw);
-                    }
-                }
-            }
-            if let Some(secondary) = &rate_limit.secondary_window {
-                if secondary.is_valid() {
-                    if let Some(qw) = secondary.to_quota_window() {
-                        quotas.push(qw);
-                    }
-                }
-            }
-        }
+        let mut quotas: Vec<_> = self
+            .valid_windows()
+            .filter_map(CodexQuotaWindowDto::to_quota_window)
+            .collect();
 
         quotas.sort_by_key(|q| match q.window_type.as_str() {
             "5h" => 0,

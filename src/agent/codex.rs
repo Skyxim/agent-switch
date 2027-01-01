@@ -49,6 +49,8 @@ pub fn default_auth_path() -> PathBuf {
     PathBuf::from(".codex").join("auth.json")
 }
 
+pub(super) const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
 pub struct CodexAgent {
     auth_path: PathBuf,
 }
@@ -406,6 +408,15 @@ impl CodexAgent {
         store: &Store,
         crypto: &dyn CryptoProvider,
     ) -> Result<crate::model::AppUsageReport> {
+        self.collect_usage_at(store, crypto, USAGE_URL).await
+    }
+
+    pub(super) async fn collect_usage_at(
+        &self,
+        store: &Store,
+        crypto: &dyn CryptoProvider,
+        endpoint: &str,
+    ) -> Result<crate::model::AppUsageReport> {
         let reg = store.load_registry()?;
         let mut report = crate::model::AppUsageReport::new("Codex");
         if reg.accounts.is_empty() {
@@ -418,34 +429,17 @@ impl CodexAgent {
             let client = client.clone();
             let is_active = reg_active.as_deref() == Some(&acc.key);
 
-            let cred_res: Result<(String, Option<String>)> = (|| {
-                let data = if is_active {
-                    if let Ok(raw) = self.read_auth_raw() {
-                        if let Ok((k, e, _, _)) = Self::parse_identity(&raw) {
-                            if k == acc.key || e.eq_ignore_ascii_case(&acc.email) {
-                                raw
-                            } else {
-                                store.read_account(&acc.key, crypto)?
-                            }
-                        } else {
-                            store.read_account(&acc.key, crypto)?
-                        }
-                    } else {
-                        store.read_account(&acc.key, crypto)?
-                    }
-                } else {
-                    store.read_account(&acc.key, crypto)?
-                };
-                Self::extract_token_info(&data)
-            })();
-
+            let current = self.current_for_account(&acc.key, reg_active.as_deref());
             async move {
-                let result = match cred_res {
-                    Ok((access_tok, aid)) => {
-                        Self::fetch_single_account_quota(&client, &access_tok, aid.as_deref()).await
-                    }
-                    Err(e) => Err(e),
-                };
+                let result = Self::query_account_usage(
+                    &client,
+                    endpoint,
+                    store,
+                    crypto,
+                    &acc.key,
+                    current.as_deref(),
+                )
+                .await;
                 (idx, acc, is_active, result)
             }
         });
@@ -569,13 +563,34 @@ impl CodexAgent {
         ))
     }
 
-    async fn fetch_single_account_quota(
+    // 仅 active 账号可借用当前登录。同邮箱可能对应多个 workspace。
+    pub(super) fn current_for_account(&self, key: &str, active: Option<&str>) -> Option<Vec<u8>> {
+        if active != Some(key) {
+            return None;
+        }
+        let raw = self.read_auth_raw().ok()?;
+        super::codex_run::matches_account(&raw, key).then_some(raw)
+    }
+
+    pub(super) async fn query_account_usage(
         client: &reqwest::Client,
-        access_token: &str,
-        account_id: Option<&str>,
+        endpoint: &str,
+        store: &Store,
+        crypto: &dyn CryptoProvider,
+        key: &str,
+        current: Option<&[u8]>,
     ) -> Result<CodexUsageResponse> {
+        let saved;
+        let data = match current {
+            Some(raw) => raw,
+            None => {
+                saved = store.read_account(key, crypto)?;
+                &saved
+            }
+        };
+        let (access_token, account_id) = Self::extract_token_info(data)?;
         let mut req = client
-            .get("https://chatgpt.com/backend-api/wham/usage")
+            .get(endpoint)
             .header("Authorization", format!("Bearer {}", access_token))
             .header("User-Agent", concat!("ags/", env!("CARGO_PKG_VERSION")));
 
@@ -615,21 +630,6 @@ impl CodexAgent {
             .access_token
             .context("No access token found in auth file. Please run `codex login`.")?;
         Ok((access, tokens.account_id))
-    }
-
-    /// 查询指定已保存账号的额度，复用现有 usage 查询实现，但不读取全局
-    /// `CODEX_HOME/auth.json`，避免预热流程混用当前桌面登录账号。
-    pub async fn query_saved_account_usage(
-        store: &Store,
-        crypto: &dyn CryptoProvider,
-        account_key: &str,
-    ) -> Result<CodexUsageResponse> {
-        let data = store
-            .read_account(account_key, crypto)
-            .context("Failed to load saved Codex account for quota readback")?;
-        let (access_token, account_id) = Self::extract_token_info(&data)?;
-        let client = reqwest::Client::new();
-        Self::fetch_single_account_quota(&client, &access_token, account_id.as_deref()).await
     }
 
     pub fn display_usage_json(val: &serde_json::Value) {
