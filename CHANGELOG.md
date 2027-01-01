@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.7] - 2027-01-01
+
+### Changed
+
+- 统一 Antigravity 的 `agy list`、`agy usage` 与全局用量展示：识别 `agy` TSV 配额后使用与 Codex 相同的进度条、`5h` / `Weekly` 标签和本地时区重置时间，未知格式回退原始文本。
+- Antigravity 独立用量命令默认隐藏邮箱，并支持 `--show-email`。
+
 ## [1.1.6] - 2027-01-01
 
 ### Changed

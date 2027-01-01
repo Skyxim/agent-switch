@@ -48,7 +48,20 @@ impl Fixture {
             store.save_registry(&registry).unwrap();
         }
         let agy = root.path().join("agy");
-        fs::write(&agy, "#!/bin/sh\n[ \"$1\" = '-p' ] && [ \"$2\" = '/usage' ] && [ \"$#\" = 2 ] || exit 2\nprintf called >> \"$CALL_LOG\"\n[ ! -f \"$FAIL_FILE\" ] || exit 3\nprintf 'Synthetic Gemini quota 0%% for agy@example.com\\n'\n").unwrap();
+        let report = root.path().join("report");
+        fs::write(
+            &report,
+            concat!(
+                "Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\n",
+                "Gemini Models\tFive Hour Limit Remaining\t100%\t2027-01-01T12:14:33Z\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &agy,
+            "#!/bin/sh\n[ \"$1\" = '-p' ] && [ \"$2\" = '/usage' ] && [ \"$#\" = 2 ] || exit 2\nprintf called >> \"$CALL_LOG\"\n[ ! -f \"$FAIL_FILE\" ] || exit 3\n/bin/cat \"$REPORT_FILE\"\n",
+        )
+        .unwrap();
         fs::set_permissions(agy, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root }
     }
@@ -69,6 +82,7 @@ impl Fixture {
             .env("AGY_KEYRING_DATA", login)
             .env("CALL_LOG", self.root.path().join("calls"))
             .env("FAIL_FILE", self.root.path().join("fail"))
+            .env("REPORT_FILE", self.root.path().join("report"))
             .output()
             .unwrap();
         assert!(
@@ -122,7 +136,32 @@ fn default_and_explicit_lists_include_live_agy_usage() {
             first < current && current < second && second < placeholder,
             "{args:?}: {out}"
         );
-        assert!(out.contains("Synthetic Gemini quota 0%"), "{args:?}: {out}");
+        assert!(out.contains("Gemini Models"), "{args:?}: {out}");
+        assert!(out.contains("5h"), "{args:?}: {out}");
+        assert!(out.contains("Weekly"), "{args:?}: {out}");
+        assert!(out.contains("100.0% left"), "{args:?}: {out}");
+        assert!(out.contains("92.0% left"), "{args:?}: {out}");
+        assert!(
+            out.contains("[█████████████████████████]"),
+            "{args:?}: {out}"
+        );
+        assert!(!out.contains("2027-01-01T12:14:33Z"), "{args:?}: {out}");
+        assert!(!out.contains("2027-01-07T06:43:35Z"), "{args:?}: {out}");
+        let five_hour_line = out
+            .lines()
+            .find(|line| line.contains("5h") && line.contains("% left"))
+            .unwrap_or_else(|| panic!("missing 5h quota line: {out}"));
+        let weekly_line = out
+            .lines()
+            .find(|line| line.contains("Weekly") && line.contains("% left"))
+            .unwrap_or_else(|| panic!("missing Weekly quota line: {out}"));
+        assert_eq!(
+            five_hour_line.find("% left").unwrap(),
+            weekly_line.find("% left").unwrap(),
+            "{args:?}: {out}"
+        );
+        assert!(out.contains("(current login)"), "{args:?}: {out}");
+        assert!(out.contains("Not queried"), "{args:?}: {out}");
         assert_eq!(f.calls(), index + 1, "{args:?}");
     }
 }
@@ -132,8 +171,9 @@ fn unknown_login_does_not_assign_zero_quota_to_the_active_account() {
     let f = Fixture::new();
     let out = f.run_with_login(&["agy"], "{}");
     assert_eq!(out.matches("Not queried").count(), 2);
-    assert!(out.contains("not matched to a saved account"));
-    assert_eq!(out.matches("Synthetic Gemini quota 0%").count(), 1);
+    assert!(out.contains("not matched to a saved account"), "{out}");
+    assert_eq!(out.matches("5h").count(), 1);
+    assert_eq!(out.matches("Weekly").count(), 1);
 }
 
 #[test]
@@ -148,6 +188,50 @@ fn agy_failure_keeps_the_account_list() {
     assert_eq!(out.matches("Not queried").count(), 2);
     assert!(out.contains("Failed to query Antigravity usage"), "{out}");
     assert_eq!(f.calls(), 1);
+}
+
+#[test]
+fn agy_unknown_output_falls_back_to_original_text() {
+    let f = Fixture::new();
+    fs::write(f.root.path().join("report"), "Gemini 5h 80%\n").unwrap();
+    let out = f.run(&["agy"]);
+    assert!(out.contains("Gemini 5h 80%"), "{out}");
+    assert!(out.contains("#1 agy-test [hidden] Test plan"), "{out}");
+    assert!(out.contains("(current login)"), "{out}");
+    assert!(out.contains("Not queried"), "{out}");
+    assert!(!out.contains("agy@example.com"), "{out}");
+}
+
+#[test]
+fn agy_unmatched_login_and_unregistered_output_emails_are_redacted() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.path().join("report"),
+        "Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\n\
+         Gemini Models\tFive Hour Limit Remaining\t100%\t2027-01-01T12:14:33Z\n",
+    )
+    .unwrap();
+    let out = f.run_with_login(&["agy"], r#"{"id_token_email":"unmatched@example.net"}"#);
+    assert!(!out.contains("unmatched@example.net"), "{out}");
+    assert!(out.contains("not matched to a saved account"), "{out}");
+    assert!(out.contains("[hidden]"), "{out}");
+
+    fs::write(
+        f.root.path().join("report"),
+        "Gemini 5h 80% for hidden@example.net and agy@example.com\n",
+    )
+    .unwrap();
+    let out = f.run(&["agy"]);
+    assert!(
+        out.contains("Gemini 5h 80% for [hidden] and [hidden]"),
+        "{out}"
+    );
+    assert!(!out.contains("hidden@example.net"), "{out}");
+    assert!(!out.contains("agy@example.com"), "{out}");
+
+    let shown = f.run(&["agy", "--show-email"]);
+    assert!(shown.contains("hidden@example.net"), "{shown}");
+    assert!(shown.contains("agy@example.com"), "{shown}");
 }
 
 #[test]
@@ -169,7 +253,7 @@ fn no_usage_skips_queries_for_all_list_entry_points() {
         let out = f.run(args);
         assert!(out.contains("[hidden]"), "{args:?}: {out}");
         assert!(!out.contains("@example.com"), "{args:?}: {out}");
-        assert!(!out.contains("Synthetic Gemini quota"), "{args:?}: {out}");
+        assert!(!out.contains("Gemini Models"), "{args:?}: {out}");
         assert!(!out.contains("Failed to query quota"), "{args:?}: {out}");
         assert_eq!(f.calls(), 0, "{args:?}");
     }

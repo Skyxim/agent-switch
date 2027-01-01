@@ -1,5 +1,6 @@
 use crate::agent::{AccountListModel, AgentApp, CurrentAccountInfo, UsageReport};
 use crate::crypto::CryptoProvider;
+use crate::model::QuotaGroup;
 use crate::ui::AccountTableOptions;
 use crate::vault::Store;
 use anyhow::Result;
@@ -52,12 +53,13 @@ pub async fn execute_list(
             }
             Ok(UsageReport::Text(text)) => {
                 let current = agent.current_account(store).ok();
+                let groups = crate::agent::agy::parse_quota_groups(&text);
                 println!(
                     "{}",
                     format_agy_usage_details(
                         &list_model,
                         current.as_ref(),
-                        Ok(&text),
+                        Ok((&text, groups.as_deref())),
                         show_header,
                         show_email,
                     )
@@ -106,13 +108,7 @@ pub async fn execute_list(
         let details = if show_email {
             details
         } else {
-            crate::ui::redact_emails(
-                &details,
-                list_model
-                    .accounts
-                    .iter()
-                    .map(|account| account.email.as_str()),
-            )
+            crate::ui::redact_emails(&details)
         };
         println!("{}", details);
     }
@@ -145,7 +141,7 @@ fn find_current_account_index(
 fn format_agy_usage_details(
     model: &AccountListModel,
     current: Option<&CurrentAccountInfo>,
-    usage: std::result::Result<&str, &str>,
+    usage: std::result::Result<(&str, Option<&[QuotaGroup]>), &str>,
     show_header: bool,
     show_email: bool,
 ) -> String {
@@ -167,21 +163,21 @@ fn format_agy_usage_details(
             account.is_active,
         ));
         match usage {
-            Ok(text) if Some(account.index) == current_index => {
+            Ok((text, groups)) if Some(account.index) == current_index => {
                 lines.push(format!("  {}", "(current login)".green()));
-                lines.extend(text.lines().map(|line| format!("  {line}")));
+                append_agy_usage(&mut lines, text, groups);
             }
             _ => lines.push(format!("  {}", "Not queried".dimmed())),
         }
     }
 
     match usage {
-        Ok(text) if current_index.is_none() => {
+        Ok((text, groups)) if current_index.is_none() => {
             lines.push(format!(
                 "\n{}",
                 "Current login (not matched to a saved account)".yellow()
             ));
-            lines.extend(text.lines().map(|line| format!("  {line}")));
+            append_agy_usage(&mut lines, text, groups);
         }
         Err(error) => lines.push(format!(
             "\n{} Failed to query Antigravity usage: {}",
@@ -194,14 +190,37 @@ fn format_agy_usage_details(
     if show_email {
         output
     } else {
-        crate::ui::redact_emails(
-            &output,
-            model
-                .accounts
-                .iter()
-                .map(|account| account.email.as_str())
-                .chain(current.iter().map(|info| info.identity.email.as_str())),
-        )
+        crate::ui::redact_emails(&output)
+    }
+}
+
+fn append_agy_usage(lines: &mut Vec<String>, text: &str, groups: Option<&[QuotaGroup]>) {
+    match groups {
+        Some(groups) => lines.extend(crate::ui::progress::format_quota_groups(groups, "  ")),
+        None => lines.extend(text.lines().map(|line| format!("  {line}"))),
+    }
+}
+
+fn format_agy_standalone_usage(
+    agent: &dyn AgentApp,
+    text: &str,
+    groups: Option<&[QuotaGroup]>,
+    show_header: bool,
+    show_email: bool,
+) -> String {
+    let mut output = Vec::new();
+    if show_header {
+        output.push(agent.display_name().bold().cyan().to_string());
+    }
+    match groups {
+        Some(groups) => output.extend(crate::ui::progress::format_quota_groups(groups, "  ")),
+        None => output.push(text.trim_end_matches(['\r', '\n']).to_string()),
+    }
+    let output = output.join("\n");
+    if show_email {
+        output
+    } else {
+        crate::ui::redact_emails(&output)
     }
 }
 
@@ -279,10 +298,17 @@ pub async fn execute_usage(
             crate::ui::progress::render_usage_report(&report, show_header, show_email);
         }
         UsageReport::Text(text) => {
-            if show_header {
-                println!("{}", agent.display_name().bold());
-            }
-            println!("{}", text.trim_end_matches(['\r', '\n']));
+            let groups = crate::agent::agy::parse_quota_groups(&text);
+            println!(
+                "{}",
+                format_agy_standalone_usage(
+                    agent,
+                    &text,
+                    groups.as_deref(),
+                    show_header,
+                    show_email,
+                )
+            );
         }
     }
     Ok(())

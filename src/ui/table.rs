@@ -286,7 +286,7 @@ pub fn render_account_table(items: &[AccountTableItem], options: &AccountTableOp
             if options.show_email {
                 text.to_owned()
             } else {
-                super::redact_emails(text, items.iter().map(|item| item.email.as_str()))
+                super::redact_emails(text)
             }
         };
         let alias_str = redact(item.alias.as_deref().unwrap_or("-"));

@@ -4,11 +4,12 @@ use crate::agent::traits::{
     UsageReport,
 };
 use crate::crypto::CryptoProvider;
+use crate::model::{format_resets_in_rfc3339_at, QuotaGroup, QuotaResetTime, QuotaWindow};
 use crate::util::{atomic_write, decode_jwt_payload};
 use crate::vault::{Account, Store};
 use anyhow::{bail, Context, Result};
 use base64::prelude::*;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use colored::*;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -126,6 +127,101 @@ pub fn default_creds_path() -> PathBuf {
 
 #[derive(Default)]
 pub struct AgyAgent;
+
+/// Parse the tab-separated quota report printed by `agy -p /usage`.
+///
+/// Recognized rows use the layout
+/// `group<TAB>bucket<TAB>remaining-percent<TAB>RFC3339-reset-time`.
+/// Any malformed, duplicated, or unknown row returns `None` so callers fall
+/// back to the original text instead of showing partial or misaligned data.
+pub fn parse_quota_groups(text: &str) -> Option<Vec<QuotaGroup>> {
+    parse_quota_groups_at(text, Utc::now())
+}
+
+fn parse_quota_groups_at(text: &str, observed_at: DateTime<Utc>) -> Option<Vec<QuotaGroup>> {
+    let mut grouped: Vec<(String, Vec<QuotaWindow>)> = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if fields.len() != 4 || fields.iter().any(|field| field.is_empty()) {
+            return None;
+        }
+
+        let group = fields[0];
+        let (window_type, display_label) = match fields[1] {
+            "Five Hour Limit Remaining" => ("5h", "5h"),
+            "Weekly Limit Remaining" => ("weekly", "Weekly"),
+            _ => return None,
+        };
+
+        let remaining_percent: f64 = fields[2].strip_suffix('%')?.trim().parse().ok()?;
+        if !remaining_percent.is_finite() || !(0.0..=100.0).contains(&remaining_percent) {
+            return None;
+        }
+
+        let reset_raw = fields[3];
+        let reset = QuotaResetTime::from_rfc3339(reset_raw)?;
+        let (reset_at, resets_in_text) = if reset.at > observed_at {
+            (
+                Some(reset),
+                Some(format_resets_in_rfc3339_at(reset_raw, observed_at)?),
+            )
+        } else {
+            (None, Some("resets soon".to_string()))
+        };
+        let used_percent = (100.0 - remaining_percent).clamp(0.0, 100.0);
+        let quota = QuotaWindow::with_reset(
+            window_type,
+            display_label,
+            remaining_percent,
+            used_percent,
+            reset_at,
+            resets_in_text,
+        );
+
+        if let Some((_, quotas)) = grouped.iter_mut().find(|(name, _)| name == group) {
+            if quotas
+                .iter()
+                .any(|existing| existing.window_type == quota.window_type)
+            {
+                return None;
+            }
+            quotas.push(quota);
+        } else {
+            grouped.push((group.to_string(), vec![quota]));
+        }
+    }
+
+    if grouped.is_empty() {
+        return None;
+    }
+
+    grouped.sort_by_key(|(name, _)| match name.as_str() {
+        "Gemini Models" => 0,
+        _ => 1,
+    });
+
+    let mut groups = Vec::with_capacity(grouped.len());
+    for (name, mut quotas) in grouped {
+        quotas.sort_by_key(|quota| match quota.window_type.as_str() {
+            "5h" => 0,
+            "daily" => 1,
+            "weekly" => 2,
+            "monthly" => 3,
+            _ => 4,
+        });
+        groups.push(QuotaGroup {
+            name: Some(name),
+            quotas,
+        });
+    }
+
+    Some(groups)
+}
 
 impl AgyAgent {
     pub fn new() -> Self {
@@ -822,6 +918,7 @@ impl AgentApp for AgyAgent {
 mod tests {
     use super::*;
     use crate::crypto::env::EnvCryptoProvider;
+    use chrono::TimeZone;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -1070,5 +1167,90 @@ mod tests {
         let list_model = agent.list_accounts(&store).unwrap();
         assert_eq!(list_model.app_id, "agy");
         assert!(list_model.is_empty());
+    }
+
+    #[test]
+    fn test_parse_quota_groups_recognizes_agy_tsv_and_sorts_windows() {
+        let text = "Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\n\
+                    Gemini Models\tFive Hour Limit Remaining\t100%\t2027-01-01T12:14:33Z\n";
+        let observed_at = Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+        let groups = parse_quota_groups_at(text, observed_at).expect("valid AGY TSV");
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name.as_deref(), Some("Gemini Models"));
+        assert_eq!(groups[0].quotas.len(), 2);
+
+        let five_hour = &groups[0].quotas[0];
+        assert_eq!(five_hour.window_type, "5h");
+        assert_eq!(five_hour.display_label, "5h");
+        assert_eq!(five_hour.remaining_percent, 100.0);
+        assert_eq!(five_hour.used_percent, 0.0);
+        assert_eq!(
+            five_hour.reset_at.as_ref().map(|reset| reset.at),
+            Some(Utc.with_ymd_and_hms(2027, 1, 1, 12, 14, 33).unwrap())
+        );
+        assert!(five_hour
+            .resets_in_text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("resets in ")));
+
+        let weekly = &groups[0].quotas[1];
+        assert_eq!(weekly.window_type, "weekly");
+        assert_eq!(weekly.display_label, "Weekly");
+        assert_eq!(weekly.remaining_percent, 92.0);
+        assert_eq!(weekly.used_percent, 8.0);
+        assert!(weekly.resets_in_text.is_some());
+        assert!(!weekly
+            .reset_display_text()
+            .unwrap()
+            .contains("2027-01-07T06:43:35Z"));
+    }
+
+    #[test]
+    fn test_parse_quota_groups_handles_expired_reset_and_multiple_groups() {
+        let observed_at = Utc.with_ymd_and_hms(2027, 1, 10, 0, 0, 0).unwrap();
+        let text = "Other Group\tWeekly Limit Remaining\t40%\t2027-01-07T06:43:35Z\n\
+                    Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\n\
+                    Gemini Models\tFive Hour Limit Remaining\t100%\t2027-01-01T12:14:33Z\n";
+        let groups = parse_quota_groups_at(text, observed_at).expect("valid AGY TSV");
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name.as_deref(), Some("Gemini Models"));
+        assert_eq!(groups[1].name.as_deref(), Some("Other Group"));
+        assert_eq!(groups[0].quotas.len(), 2);
+        assert_eq!(groups[1].quotas.len(), 1);
+        for quota in groups.iter().flat_map(|group| &group.quotas) {
+            assert!(quota.reset_at.is_none());
+            assert_eq!(quota.resets_in_text.as_deref(), Some("resets soon"));
+            assert_eq!(quota.reset_display_text().as_deref(), Some("resets soon"));
+        }
+    }
+
+    #[test]
+    fn test_parse_quota_groups_rejects_unknown_or_malformed_input() {
+        assert!(parse_quota_groups("").is_none());
+        assert!(parse_quota_groups("Gemini  5h  80%\n").is_none());
+        assert!(parse_quota_groups(
+            "Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\n\
+             Gemini Models\tWeekly Limit Remaining\t90%\t2027-01-08T06:43:35Z\n"
+        )
+        .is_none());
+        assert!(parse_quota_groups(
+            "Gemini Models\tWeekly Limit Remaining\t92%\tnot-a-timestamp\n"
+        )
+        .is_none());
+        for percent in ["-1%", "101%", "abc%", "NaN%", "inf%", "92"] {
+            let line =
+                format!("Gemini Models\tWeekly Limit Remaining\t{percent}\t2027-01-07T06:43:35Z\n");
+            assert!(parse_quota_groups(&line).is_none(), "{percent}");
+        }
+        assert!(parse_quota_groups(
+            "Gemini Models\tWeekly Limit Remaining\t92%\t2027-01-07T06:43:35Z\nextra\n"
+        )
+        .is_none());
+        assert!(parse_quota_groups(
+            "Gemini Models\tUnknown Limit Remaining\t92%\t2027-01-07T06:43:35Z\n"
+        )
+        .is_none());
     }
 }

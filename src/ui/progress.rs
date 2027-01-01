@@ -212,6 +212,35 @@ pub(crate) fn format_account_heading(
     )
 }
 
+/// Format grouped quota windows using the same labels, bars, and local reset times as Codex.
+pub(crate) fn format_quota_groups(
+    groups: &[crate::model::QuotaGroup],
+    base_indent: &str,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for group in groups {
+        if group.quotas.is_empty() {
+            continue;
+        }
+        let quota_indent = if let Some(ref name) = group.name {
+            lines.push(format!("{}{}", base_indent, name.bold()));
+            format!("{}  ", base_indent)
+        } else {
+            base_indent.to_string()
+        };
+        for quota in &group.quotas {
+            let reset_text = quota.reset_display_text();
+            lines.push(format_quota_line(
+                &quota_indent,
+                &quota.display_label,
+                quota.remaining_percent,
+                reset_text.as_deref(),
+            ));
+        }
+    }
+    lines
+}
+
 /// Format an entire AppUsageReport into a styled string.
 pub fn format_usage_report(
     report: &crate::model::AppUsageReport,
@@ -272,38 +301,14 @@ pub fn format_usage_report(
             continue;
         }
 
-        for group in &acc.groups {
-            if group.quotas.is_empty() {
-                continue;
-            }
-
-            let quota_indent = if let Some(ref name) = group.name {
-                lines.push(format!("  {}", name.bold()));
-                "    "
-            } else {
-                "  "
-            };
-
-            for quota in &group.quotas {
-                let reset_text = quota.reset_display_text();
-                lines.push(format_quota_line(
-                    quota_indent,
-                    &quota.display_label,
-                    quota.remaining_percent,
-                    reset_text.as_deref(),
-                ));
-            }
-        }
+        lines.extend(format_quota_groups(&acc.groups, "  "));
     }
 
     let result = lines.join("\n");
     if show_email {
         result
     } else {
-        super::redact_emails(
-            &result,
-            report.accounts.iter().map(|account| account.email.as_str()),
-        )
+        super::redact_emails(&result)
     }
 }
 
