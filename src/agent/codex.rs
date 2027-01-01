@@ -7,7 +7,7 @@ use crate::crypto::CryptoProvider;
 use crate::util::atomic_write;
 use crate::vault::{Account, Store};
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use colored::*;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -464,7 +464,7 @@ impl CodexAgent {
             acc_report.is_active = is_active;
 
             match res {
-                Ok(val) => {
+                Ok((val, observed_at)) => {
                     let plan = val
                         .plan_type
                         .as_deref()
@@ -472,7 +472,7 @@ impl CodexAgent {
                         .or(acc.plan);
                     acc_report.tier = plan;
 
-                    let quotas = val.parse_quota_windows();
+                    let quotas = val.parse_quota_windows_at(observed_at);
                     if !quotas.is_empty() {
                         acc_report
                             .groups
@@ -491,6 +491,13 @@ impl CodexAgent {
     }
 
     pub fn parse_codex_quota_windows(val: &serde_json::Value) -> Vec<crate::model::QuotaWindow> {
+        Self::parse_codex_quota_windows_at(val, Utc::now())
+    }
+
+    pub fn parse_codex_quota_windows_at(
+        val: &serde_json::Value,
+        observed_at: DateTime<Utc>,
+    ) -> Vec<crate::model::QuotaWindow> {
         let mut quotas = Vec::new();
 
         if let Some(rate_limit) = val.get("rate_limit").filter(|v| !v.is_null()) {
@@ -498,7 +505,7 @@ impl CodexAgent {
                 .get("primary_window")
                 .filter(|w| Self::is_valid_window(w))
             {
-                if let Some(qw) = Self::build_codex_window(primary) {
+                if let Some(qw) = Self::build_codex_window(primary, observed_at) {
                     quotas.push(qw);
                 }
             }
@@ -506,7 +513,7 @@ impl CodexAgent {
                 .get("secondary_window")
                 .filter(|w| Self::is_valid_window(w))
             {
-                if let Some(qw) = Self::build_codex_window(secondary) {
+                if let Some(qw) = Self::build_codex_window(secondary, observed_at) {
                     quotas.push(qw);
                 }
             }
@@ -523,57 +530,25 @@ impl CodexAgent {
         quotas
     }
 
-    fn build_codex_window(window: &serde_json::Value) -> Option<crate::model::QuotaWindow> {
-        let used_pct = window
-            .get("used_percent")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
-        let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
-
-        let secs_opt = window
-            .get("limit_window_seconds")
-            .or_else(|| window.get("window_seconds"))
-            .and_then(|v| v.as_i64());
-
-        let (window_type, display_label) = match secs_opt {
-            Some(18000) => ("5h".to_string(), "5h".to_string()),
-            Some(604800) => ("weekly".to_string(), "Weekly".to_string()),
-            Some(86400) => ("daily".to_string(), "Daily".to_string()),
-            Some(2592000) => ("monthly".to_string(), "Monthly".to_string()),
-            Some(s) if s > 0 && s % 86400 == 0 => {
-                let d = s / 86400;
-                (format!("{}d", d), format!("{}-Day", d))
-            }
-            Some(s) if s > 0 && s % 3600 == 0 => {
-                let h = s / 3600;
-                (format!("{}h", h), format!("{}-Hour", h))
-            }
-            Some(s) if s > 0 => (format!("{}s", s), format!("{}-Sec", s)),
-            _ => ("window".to_string(), "Window".to_string()),
+    fn build_codex_window(
+        window: &serde_json::Value,
+        observed_at: DateTime<Utc>,
+    ) -> Option<crate::model::QuotaWindow> {
+        let dto = crate::agent::dto::CodexQuotaWindowDto {
+            used_percent: window.get("used_percent").and_then(|v| v.as_f64()),
+            limit_window_seconds: window.get("limit_window_seconds").and_then(|v| v.as_i64()),
+            window_seconds: window.get("window_seconds").and_then(|v| v.as_i64()),
+            reset_after_seconds: window.get("reset_after_seconds").and_then(|v| v.as_i64()),
+            reset_at: window.get("reset_at").and_then(|v| v.as_i64()),
         };
-
-        let reset_after_s = window.get("reset_after_seconds").and_then(|v| v.as_i64());
-
-        let resets_in_text = reset_after_s.map(crate::model::format_resets_in_seconds);
-        let reset_time =
-            reset_after_s.map(|s| (Utc::now() + chrono::Duration::seconds(s)).to_rfc3339());
-
-        Some(crate::model::QuotaWindow::new(
-            window_type,
-            display_label,
-            rem_pct,
-            used_pct,
-            reset_time,
-            resets_in_text,
-        ))
+        dto.to_quota_window_at(observed_at)
     }
 
     async fn fetch_single_account_quota(
         client: &reqwest::Client,
         access_token: &str,
         account_id: Option<&str>,
-    ) -> Result<CodexUsageResponse> {
+    ) -> Result<(CodexUsageResponse, DateTime<Utc>)> {
         let mut req = client
             .get("https://chatgpt.com/backend-api/wham/usage")
             .header("Authorization", format!("Bearer {}", access_token))
@@ -587,6 +562,7 @@ impl CodexAgent {
             .send()
             .await
             .context("Failed to query Codex usage endpoint")?;
+        let observed_at = Utc::now();
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -605,7 +581,7 @@ impl CodexAgent {
             .json()
             .await
             .context("Failed to parse Codex usage response")?;
-        Ok(usage_resp)
+        Ok((usage_resp, observed_at))
     }
 
     fn extract_token_info(data: &[u8]) -> Result<(String, Option<String>)> {
@@ -629,7 +605,9 @@ impl CodexAgent {
             .context("Failed to load saved Codex account for quota readback")?;
         let (access_token, account_id) = Self::extract_token_info(&data)?;
         let client = reqwest::Client::new();
-        Self::fetch_single_account_quota(&client, &access_token, account_id.as_deref()).await
+        Self::fetch_single_account_quota(&client, &access_token, account_id.as_deref())
+            .await
+            .map(|(usage, _observed_at)| usage)
     }
 
     pub fn display_usage_json(val: &serde_json::Value) {
@@ -644,12 +622,13 @@ impl CodexAgent {
 
         let mut rendered_any = false;
         if let Some(rate_limit) = val.get("rate_limit").filter(|v| !v.is_null()) {
+            let observed_at = Utc::now();
             if let Some(primary) = rate_limit
                 .get("primary_window")
                 .filter(|w| Self::is_valid_window(w))
             {
                 let label = Self::derive_window_label("Primary Window", primary);
-                Self::render_window(&label, primary);
+                Self::render_window(&label, primary, observed_at);
                 rendered_any = true;
             }
             if let Some(secondary) = rate_limit
@@ -657,7 +636,7 @@ impl CodexAgent {
                 .filter(|w| Self::is_valid_window(w))
             {
                 let label = Self::derive_window_label("Secondary Window", secondary);
-                Self::render_window(&label, secondary);
+                Self::render_window(&label, secondary, observed_at);
                 rendered_any = true;
             }
         }
@@ -705,18 +684,15 @@ impl CodexAgent {
         }
         window.get("used_percent").is_some()
             || window.get("reset_after_seconds").is_some()
+            || window.get("reset_at").and_then(|v| v.as_i64()).is_some()
             || window.get("limit_window_seconds").is_some()
     }
 
-    fn render_window(label: &str, window: &serde_json::Value) {
-        let used_pct = window
-            .get("used_percent")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let reset_after_s = window
-            .get("reset_after_seconds")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+    fn render_window(label: &str, window: &serde_json::Value, observed_at: DateTime<Utc>) {
+        let Some(quota) = Self::build_codex_window(window, observed_at) else {
+            return;
+        };
+        let used_pct = quota.used_percent;
 
         let bar_width = 25;
         let filled = ((used_pct / 100.0) * bar_width as f64).round() as usize;
@@ -732,26 +708,17 @@ impl CodexAgent {
             bar_str.green()
         };
 
-        let days = reset_after_s / 86400;
-        let rem_s = reset_after_s % 86400;
-        let hours = rem_s / 3600;
-        let mins = (rem_s % 3600) / 60;
-        let reset_str = if days > 0 {
-            format!("resets in {}d {}h", days, hours)
-        } else if hours > 0 {
-            format!("resets in {}h {}m", hours, mins)
-        } else if mins > 0 {
-            format!("resets in {}m", mins)
-        } else {
-            "resets soon".to_string()
-        };
+        let reset_suffix = quota
+            .reset_display_text()
+            .map(|text| format!(" {}", format!("({})", text).dimmed()))
+            .unwrap_or_default();
 
         println!(
-            "  {:<18} {} {:>5.1}% ({})",
+            "  {:<18} {} {:>5.1}%{}",
             label.bold(),
             colored_bar,
             used_pct,
-            reset_str.dimmed()
+            reset_suffix
         );
     }
 }
@@ -987,6 +954,50 @@ mod tests {
         assert_eq!(
             CodexAgent::derive_window_label("Fallback Window", &win_none),
             "Fallback Window"
+        );
+    }
+
+    #[test]
+    fn test_parse_codex_quota_windows_prefers_absolute_reset_at() {
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let absolute = chrono::DateTime::parse_from_rfc3339("2026-01-02T05:15:42Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let val = serde_json::json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 25.0,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 60,
+                    "reset_at": absolute.timestamp()
+                }
+            }
+        });
+
+        let quotas = CodexAgent::parse_codex_quota_windows_at(&val, anchor);
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].resets_in_text.as_deref(), Some("resets in 1m"));
+        let reset = quotas[0].reset_at.as_ref().expect("structured reset time");
+        assert_eq!(reset.at, absolute);
+        assert_eq!(reset.precision, crate::model::ResetTimePrecision::Seconds);
+
+        let invalid_absolute = serde_json::json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 25.0,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600,
+                    "reset_at": "not-a-timestamp"
+                }
+            }
+        });
+        let fallback = CodexAgent::parse_codex_quota_windows_at(&invalid_absolute, anchor);
+        assert_eq!(fallback[0].resets_in_text.as_deref(), Some("resets in 1h"));
+        assert_eq!(
+            fallback[0].reset_at.as_ref().map(|reset| reset.precision),
+            Some(crate::model::ResetTimePrecision::Minutes)
         );
     }
 
